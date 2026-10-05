@@ -4443,6 +4443,59 @@ MPT_ATTR_NOINLINE MPT_DECL_NOINLINE static void TestLoadSaveFile()
 #ifdef MODPLUG_TRACKER
 	bool saveMutedChannels = TrackerSettings::Instance().MiscSaveChannelMuteStatus;
 	TrackerSettings::Instance().MiscSaveChannelMuteStatus = true;
+#ifndef MODPLUG_NO_FILESAVE
+	// Verify saved-with overrides in both the IT header and extended song properties.
+	{
+		auto &setting = TrackerSettings::Instance().MiscSaveVersion;
+		const auto previousVersion = setting.Get();
+		for(const auto &text : {U_(""), U_("1.29.03.01"), U_("invalid"), U_("0.00.00.00"), U_("1.234.00.00")})
+		{
+			setting = text;
+			const auto expected = (text == U_("1.29.03.01") ? MPT_V("1.29.03.01") : Version::Current()).GetRawVersion();
+			for(const auto type : {MOD_TYPE_IT, MOD_TYPE_MPT})
+			{
+				CSoundFile sndFile;
+				sndFile.Create(type, 4);
+				for(const bool compatibilityExport : {false, true})
+				{
+					if(type == MOD_TYPE_MPT && compatibilityExport)
+						continue;
+					std::ostringstream stream;
+					VERIFY_EQUAL_NONCONT(sndFile.SaveIT(stream, mpt::PathString(), compatibilityExport), true);
+					const std::string data = stream.str();
+					FileReader file(mpt::byte_cast<mpt::const_byte_span>(mpt::as_span(data)));
+					file.Seek(40); // cwtv
+					VERIFY_EQUAL_NONCONT(file.ReadUint16LE(), type == MOD_TYPE_MPT ? 0x891 : (0x5000 | ((expected >> 16) & 0x0FFF)));
+					if(compatibilityExport)
+					{
+						file.Seek(60); // reserved holds the low version bits in compatibility exports.
+						VERIFY_EQUAL_NONCONT(file.ReadUint32LE(), expected & 0xFFFF);
+					} else
+					{
+						const auto chunk = data.find("VWSL"); // LSWV is written little-endian.
+						VERIFY_EQUAL_NONCONT(chunk != std::string::npos, true);
+						if(chunk != std::string::npos)
+						{
+							file.Seek(chunk + 6);
+							VERIFY_EQUAL_NONCONT(file.ReadUint32LE(), expected);
+						}
+						if(type == MOD_TYPE_MPT)
+						{
+							file.Seek(data.size() - 4);
+							const auto start = file.ReadUint32LE();
+							std::istringstream input(data);
+							input.seekg(start);
+							srlztn::SsbRead ssb(input);
+							ssb.BeginRead("mptm", Version::Current().GetRawVersion());
+							VERIFY_EQUAL_NONCONT(ssb.GetReadVersion(), expected);
+						}
+					}
+				}
+			}
+		}
+		setting = previousVersion;
+	}
+#endif
 #endif
 
 	mpt::PathString filenameBaseSrc = GetTestFilenameBase();
