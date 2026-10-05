@@ -21,6 +21,7 @@ OPENMPT_NAMESPACE_BEGIN
 
 class CModControlView;
 class CModControlDlg;
+class CViewGlobals;
 
 struct GeneralViewState
 {
@@ -100,6 +101,7 @@ protected:
 
 	CSplitterWnd m_wndSplitter;
 	HWND m_hWndCtrl = nullptr, m_hWndView = nullptr;
+	CViewGlobals *m_generalView = nullptr;  // Owned by the splitter, including while hidden.
 	GeneralViewState m_ViewGeneral;
 	PatternViewState m_ViewPatterns;
 	SampleViewState m_ViewSamples;

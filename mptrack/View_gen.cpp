@@ -250,7 +250,7 @@ void CViewGlobals::OnInitialUpdate()
 }
 
 
-void CViewGlobals::OnDestroy()
+void CViewGlobals::SaveViewState()
 {
 	CChildFrame *pFrame = (CChildFrame *)GetParentFrame();
 	if (pFrame)
@@ -261,6 +261,35 @@ void CViewGlobals::OnDestroy()
 		generalState.nPlugin = m_nCurrentPlugin;
 		generalState.nParam = m_nCurrentParam;
 	}
+}
+
+
+void CViewGlobals::Suspend()
+{
+	SaveViewState();
+	m_lastEdit = CHANNELINDEX_INVALID;
+	m_suspended = true;
+}
+
+
+void CViewGlobals::Resume()
+{
+	m_suspended = false;
+	m_lastEdit = CHANNELINDEX_INVALID;
+	if(m_refreshPending)
+	{
+		m_refreshPending = false;
+		UpdateView(UpdateHint().ModType());
+	}
+	// Playback can change these values without a document update hint.
+	OnParamChanged();
+	UpdateDryWetDisplay();
+}
+
+
+void CViewGlobals::OnDestroy()
+{
+	SaveViewState();
 	CFormView::OnDestroy();
 }
 
@@ -336,6 +365,11 @@ void CViewGlobals::UpdateView(UpdateHint hint, CObject *pObject)
 		return;
 	}
 	FlagSet<HintType> hintType = hint.GetType();
+	if(m_suspended)
+	{
+		m_refreshPending = true;
+		return;
+	}
 	const bool updateAll = hintType[HINT_MODTYPE];
 	const auto updateChannel = genHint.GetChannel();
 	const int updateTab = (updateChannel < sndFile.GetNumChannels()) ? (updateChannel / CHANNELS_IN_TAB) : m_nActiveTab;
@@ -1085,6 +1119,8 @@ void CViewGlobals::OnRemovePlugin()
 
 LRESULT CViewGlobals::OnParamAutomated(WPARAM plugin, LPARAM param)
 {
+	if(m_suspended)
+		return 0;
 	if(plugin == m_nCurrentPlugin && static_cast<PlugParamIndex>(param) == m_nCurrentParam)
 	{
 		OnParamChanged();
@@ -1095,6 +1131,8 @@ LRESULT CViewGlobals::OnParamAutomated(WPARAM plugin, LPARAM param)
 
 LRESULT CViewGlobals::OnDryWetRatioChangedFromPlayer(WPARAM plugin, LPARAM)
 {
+	if(m_suspended)
+		return 0;
 	if(plugin == m_nCurrentPlugin)
 	{
 		UpdateDryWetDisplay();
@@ -1407,6 +1445,8 @@ void CViewGlobals::OnOutputRoutingChanged()
 
 LRESULT CViewGlobals::OnModViewMsg(WPARAM wParam, LPARAM /*lParam*/)
 {
+	if(m_suspended)
+		return 0;
 	switch(wParam)
 	{
 		case VIEWMSG_SETFOCUS:
