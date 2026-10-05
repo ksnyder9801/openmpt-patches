@@ -248,13 +248,43 @@ BOOL CChildFrame::ChangeViewClass(CRuntimeClass* pViewClass, CCreateContext* pCo
 		return TRUE;
 	if(!m_currentViewClassName.empty())
 	{
-		if(pMainFrm->GetMidiRecordCallback() == dynamic_cast<IMidiInputCallback *>(m_wndSplitter.GetPane(1, 0)))
+		auto *oldView = static_cast<CView *>(m_wndSplitter.GetPane(1, 0));
+		if(pMainFrm->GetMidiRecordCallback() == dynamic_cast<IMidiInputCallback *>(oldView))
 			pMainFrm->SetMidiRecordCallback(nullptr);
 		m_currentViewClassName.clear();
-		m_wndSplitter.DeleteView(1, 0);
+		if(oldView == m_generalView)
+		{
+			// The hidden view remains a document view, but no longer a splitter pane.
+			m_generalView->Suspend();
+			if(GetActiveView() == oldView)
+				SetActiveView(static_cast<CView *>(m_wndSplitter.GetPane(0, 0)));
+			if(CWnd *focus = GetFocus(); focus && (focus == oldView || oldView->IsChild(focus)))
+				m_wndSplitter.GetPane(0, 0)->SetFocus();
+			m_generalView->ShowWindow(SW_HIDE);
+			m_generalView->SetDlgCtrlID(0);
+		} else
+		{
+			m_wndSplitter.DeleteView(1, 0);
+		}
 	}
 	m_hWndView = nullptr;
-	if (!m_wndSplitter.CreateView(1, 0, pViewClass, CSize(0, 0), pContext)) return FALSE;
+	if(pViewClass == RUNTIME_CLASS(CViewGlobals) && m_generalView)
+	{
+		m_generalView->SetDlgCtrlID(m_wndSplitter.IdFromRowCol(1, 0));
+		m_generalView->Resume();
+		m_generalView->ShowWindow(SW_SHOWNA);
+	} else
+	{
+		if(!m_wndSplitter.CreateView(1, 0, pViewClass, CSize(0, 0), pContext))
+		{
+			// Keep a usable pane if creating the requested view fails.
+			if(m_generalView)
+				ChangeViewClass(RUNTIME_CLASS(CViewGlobals));
+			return FALSE;
+		}
+		if(pViewClass == RUNTIME_CLASS(CViewGlobals))
+			m_generalView = static_cast<CViewGlobals *>(m_wndSplitter.GetPane(1, 0));
+	}
 	// Get 2nd window handle
 	if ((pWnd = m_wndSplitter.GetPane(1, 0)) != NULL) m_hWndView = pWnd->m_hWnd;
 	m_currentViewClassName = pViewClass->m_lpszClassName;
@@ -385,6 +415,13 @@ void CChildFrame::UpdateMidiRecordCallback() const
 void CChildFrame::OnDestroy()
 {
 	SavePosition();
+	// Destroy the retained document view before the splitter and frame go away.
+	if(m_generalView)
+	{
+		auto *generalView = m_generalView;
+		m_generalView = nullptr;
+		generalView->DestroyWindow();
+	}
 	if(m_lastActiveFrame == this)
 		m_lastActiveFrame = nullptr;
 	CMDIChildWnd::OnDestroy();
