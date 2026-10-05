@@ -11,6 +11,7 @@
 
 #include "stdafx.h"
 #include "View_gen.h"
+#include "ComboBoxSizing.h"
 #include "AbstractVstEditor.h"
 #include "Childfrm.h"
 #include "Ctrl_gen.h"
@@ -127,6 +128,14 @@ BEGIN_MESSAGE_MAP(CViewGlobals, CFormView)
 	ON_NOTIFY_EX_RANGE(TTN_NEEDTEXT, 0, 0xFFFF, &CViewGlobals::OnToolTipText)
 	//}}AFX_MSG_MAP
 END_MESSAGE_MAP()
+
+
+BOOL CViewGlobals::OnCommand(WPARAM wParam, LPARAM lParam)
+{
+	if(lParam && HIWORD(wParam) == CBN_DROPDOWN)
+		OpenMPTDropdownSizing::SetMaximumVisibleItems(reinterpret_cast<HWND>(lParam));
+	return CFormView::OnCommand(wParam, lParam);
+}
 
 
 void CViewGlobals::DoDataExchange(CDataExchange* pDX)

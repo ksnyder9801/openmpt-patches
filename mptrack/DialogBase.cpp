@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include "DialogBase.h"
+#include "ComboBoxSizing.h"
 #include "HighDPISupport.h"
 #include "InputHandler.h"
 #include "Mainfrm.h"
@@ -30,6 +31,14 @@ BOOL DialogBase::OnInitDialog()
 	UpdateDPI();
 	EnableToolTips();
 	return CDialog::OnInitDialog();
+}
+
+
+BOOL DialogBase::OnCommand(WPARAM wParam, LPARAM lParam)
+{
+	if(lParam && HIWORD(wParam) == CBN_DROPDOWN)
+		OpenMPTDropdownSizing::SetMaximumVisibleItems(reinterpret_cast<HWND>(lParam));
+	return CDialog::OnCommand(wParam, lParam);
 }
 
 

@@ -73,6 +73,7 @@ public:
 public:
 	//{{AFX_VIRTUAL(CViewGlobals)
 	void OnInitialUpdate() override;
+	BOOL OnCommand(WPARAM wParam, LPARAM lParam) override;
 	void DoDataExchange(CDataExchange *pDX) override;
 	void OnUpdate(CView *pSender, LPARAM lHint, CObject *pHint) override;
 	INT_PTR OnToolHitTest(CPoint point, TOOLINFO *pTI) const override;
