@@ -353,7 +353,7 @@ namespace MidiExport
 			return IMidiPlugin::GetMidiChannel(chn, trackChannel);
 		}
 
-		void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel) override
+		void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel, std::optional<PluginMidiTime> timestamp = std::nullopt) override
 		{
 			if(note == NOTE_NOTECUT && (m_oldInstr == nullptr || !(m_oldInstr->nMixPlug != 0 && m_oldInstr->HasValidMIDIChannel())))
 			{
@@ -363,7 +363,7 @@ namespace MidiExport
 			SynchronizeMidiChannelState();
 			if(trackChannel < std::size(m_sndFile.m_PlayState.Chn))
 				m_channelState->lastModChannel[GetMidiChannel(m_sndFile.m_PlayState.Chn[trackChannel], trackChannel)] = trackChannel;
-			IMidiPlugin::MidiCommand(instr, note, vol, trackChannel);
+			IMidiPlugin::MidiCommand(instr, note, vol, trackChannel, timestamp);
 		}
 
 		void MidiPitchBendRaw(int32 pitchbend, CHANNELINDEX trackerChn) override

@@ -868,10 +868,12 @@ void IMidiPlugin::MidiVibrato(int32 depth, int8 pwd, CHANNELINDEX trackerChn)
 }
 
 
-void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel)
+void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel, std::optional<PluginMidiTime> timestamp)
 {
 	if(trackChannel >= MAX_CHANNELS)
 		return;
+	const bool realtime = timestamp.has_value() || m_SndFile.m_PlayState.Chn[trackChannel].isPreviewNote;
+	const auto sendMidi = [this, realtime, timestamp](const auto &message) { return realtime ? MidiSendRealtime(message, timestamp) : MidiSend(message); };
 
 	const auto midiCh = GetMidiChannel(trackChannel);
 	PlugInstrChannel &channel = m_MidiCh[midiCh];
@@ -891,8 +893,8 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 		uint8 low = static_cast<uint8>(midiBank & 0x7F);
 
 		//m_SndFile.ProcessMIDIMacro(trackChannel, false, m_SndFile.m_MidiCfg.Global[MIDIOUT_BANKSEL], 0, m_nSlot + 1);
-		MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_BankSelect_Coarse, midiCh, high));
-		MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_BankSelect_Fine, midiCh, low));
+		sendMidi(MIDIEvents::CC(MIDIEvents::MIDICC_BankSelect_Coarse, midiCh, high));
+		sendMidi(MIDIEvents::CC(MIDIEvents::MIDICC_BankSelect_Fine, midiCh, low));
 
 		channel.currentBank = midiBank;
 	}
@@ -904,7 +906,7 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 	{
 		channel.currentProgram = midiProg;
 		//m_SndFile.ProcessMIDIMacro(trackChannel, false, m_SndFile.m_MidiCfg.Global[MIDIOUT_PROGRAM], 0, m_nSlot + 1);
-		MidiSend(MIDIEvents::ProgramChange(midiCh, midiProg));
+		sendMidi(MIDIEvents::ProgramChange(midiCh, midiProg));
 	}
 
 
@@ -915,7 +917,7 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 		if(i < mpt::array_size<decltype(channel.noteOnMap)>::size && channel.noteOnMap[i][trackChannel])
 		{
 			channel.noteOnMap[i][trackChannel]--;
-			MidiSend(MIDIEvents::NoteOff(midiCh, i, 0));
+			sendMidi(MIDIEvents::NoteOff(midiCh, i, 0));
 		}
 	}
 
@@ -924,14 +926,14 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 	// Also less likely to cause a VST event buffer overflow.
 	else if(note == NOTE_NOTECUT)  // ^^
 	{
-		MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_AllNotesOff, midiCh, 0));
-		MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_AllSoundOff, midiCh, 0));
+		sendMidi(MIDIEvents::CC(MIDIEvents::MIDICC_AllNotesOff, midiCh, 0));
+		sendMidi(MIDIEvents::CC(MIDIEvents::MIDICC_AllSoundOff, midiCh, 0));
 
 		// Turn off all notes
 		for(uint8 i = 0; i < std::size(channel.noteOnMap); i++)
 		{
 			channel.noteOnMap[i][trackChannel] = 0;
-			MidiSend(MIDIEvents::NoteOff(midiCh, i, volume));
+			sendMidi(MIDIEvents::NoteOff(midiCh, i, volume));
 		}
 
 	}
@@ -945,7 +947,7 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 			// Some VSTis need a note off for each instance of a note on, e.g. fabfilter.
 			while(channel.noteOnMap[i][trackChannel])
 			{
-				MidiSend(MIDIEvents::NoteOff(midiCh, i, volume));
+				sendMidi(MIDIEvents::NoteOff(midiCh, i, volume));
 				channel.noteOnMap[i][trackChannel]--;
 			}
 		}
@@ -979,7 +981,7 @@ void IMidiPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vo
 			channel.noteOnMap[rawNote][trackChannel]++;
 		}
 
-		MidiSend(MIDIEvents::NoteOn(midiCh, rawNote, volume));
+		sendMidi(MIDIEvents::NoteOn(midiCh, rawNote, volume));
 	}
 }
 

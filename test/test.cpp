@@ -10,6 +10,9 @@
 
 #include "stdafx.h"
 #include "test.h"
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+#include "VstPreviewTimingTests.h"
+#endif
 
 
 #ifdef ENABLE_TESTS
@@ -505,6 +508,9 @@ void DoTests()
 	DO_TEST(TestSampleConversion);
 	DO_TEST(TestITCompression);
 	DO_TEST(TestMIDIMacroParser);
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	RunVstPreviewTimingTests([](bool success) { VERIFY_EQUAL(success, true); });
+#endif
 
 	// slower tests, require opening a CModDoc
 	DO_TEST(TestPCnoteSerialization);

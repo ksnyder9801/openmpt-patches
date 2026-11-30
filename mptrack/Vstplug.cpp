@@ -1458,10 +1458,10 @@ void CVstPlugin::PositionChanged()
 
 
 // Send events to plugin. Returns true if there are events left to be processed.
-void CVstPlugin::ProcessVSTEvents()
+void CVstPlugin::ProcessVSTEvents(uint32 numFrames)
 {
 	// Process VST events
-	if(m_Effect.dispatcher != nullptr && vstEvents.Finalise() > 0)
+	if(m_Effect.dispatcher != nullptr && (m_flushingMidi ? vstEvents.Finalise() : vstEvents.Finalise(numFrames, m_nSampleRate)) > 0)
 	{
 		DWORD exception = SETryOrError([&](){ m_Effect.dispatcher(&m_Effect, effProcessEvents, 0, 0, &vstEvents, 0); });
 		ResetSilence();
@@ -1540,7 +1540,7 @@ void CVstPlugin::ReceiveVSTEvents(const VstEvents *events)
 
 void CVstPlugin::Process(float *pOutL, float *pOutR, uint32 numFrames)
 {
-	ProcessVSTEvents();
+	ProcessVSTEvents(numFrames);
 
 	// If the plugin is found & ok, continue
 	if(m_pProcessFP != nullptr && m_mixBuffer.Ok())
@@ -1628,6 +1628,18 @@ void CVstPlugin::Process(float *pOutL, float *pOutR, uint32 numFrames)
 
 bool CVstPlugin::MidiSend(mpt::const_byte_span midiData)
 {
+	return SendMidiEvent(midiData, false, std::nullopt);
+}
+
+
+bool CVstPlugin::MidiSendRealtime(mpt::const_byte_span midiData, std::optional<PluginMidiTime> timestamp)
+{
+	return SendMidiEvent(midiData, true, timestamp);
+}
+
+
+bool CVstPlugin::SendMidiEvent(mpt::const_byte_span midiData, bool realtime, std::optional<PluginMidiTime> timestamp)
+{
 	if(IsBypassed() || midiData.empty())
 		return true;
 
@@ -1643,26 +1655,27 @@ bool CVstPlugin::MidiSend(mpt::const_byte_span midiData)
 		return vstEvents.Enqueue(&event);
 	} else
 	{
-		// Note-Offs go at the start of the queue (since OpenMPT 1.17). Needed for situations like this:
-		// ... ..|C-5 01
-		// C-5 01|=== ..
-		// TODO: Should not be used with real-time notes! Letting the key go too quickly
-		// (e.g. while output device is being initialized) will cause the note to be stuck!
-		bool insertAtFront = (MIDIEvents::GetTypeFromEvent(midiData) == MIDIEvents::evNoteOff);
-
 		VstMidiEvent event{};
 		event.type = kVstMidiType;
 		event.byteSize = sizeof(event);
 		MPT_ASSERT(midiData.size() <= event.midiData.size() && midiData.size() == MIDIEvents::GetEventLength(midiData[0]));
 		std::copy(midiData.data(), midiData.data() + std::min(event.midiData.size(), midiData.size()), event.midiData.begin());
 
-		return vstEvents.Enqueue(&event, insertAtFront);
+		return vstEvents.EnqueueMidi(event, realtime, timestamp);
 	}
 }
 
 
 void CVstPlugin::HardAllNotesOff()
 {
+	vstEvents.ClearAll();
+	struct FlushScope
+	{
+		bool &target;
+		bool previous;
+		~FlushScope() { target = previous; }
+	} flushScope{m_flushingMidi, m_flushingMidi};
+	m_flushingMidi = true;
 	constexpr uint32 SCRATCH_BUFFER_SIZE = 64;
 	float out[2][SCRATCH_BUFFER_SIZE]; // scratch buffers
 

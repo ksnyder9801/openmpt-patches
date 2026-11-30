@@ -928,8 +928,23 @@ UINT CModDoc::ShowLog(const CString &preamble, const CString &title, CWnd *paren
 }
 
 
+// Capture the input message time before plugin/device startup can block the UI.
+static PluginMidiTime PreviewMidiTime()
+{
+	// Use one mapping between Windows' message clock and the MIDI clock so
+	// coarse GetTickCount resolution cannot introduce jitter between events.
+	static const auto origin = std::chrono::steady_clock::now() - std::chrono::milliseconds(::GetTickCount64());
+	const auto messageTime = static_cast<DWORD>(::GetMessageTime());
+	if(messageTime == 0 || messageTime == static_cast<DWORD>(-1)) return std::chrono::steady_clock::now();
+	const auto ticks = ::GetTickCount64();
+	const auto age = static_cast<DWORD>(ticks - messageTime);  // Handles the 32-bit message clock wrapping.
+	return origin + std::chrono::milliseconds(ticks - age);
+}
+
+
 void CModDoc::ProcessMIDI(mpt::const_byte_span midiData, SAMPLEINDEX smp, INSTRUMENTINDEX ins, IMixPlugin *plugin)
 {
+	const auto timestamp = PreviewMidiTime();
 	MIDIEvents::EventType event  = MIDIEvents::GetTypeFromEvent(midiData);
 	const uint8 channel = MIDIEvents::GetChannelFromEvent(midiData);
 	const uint8 midiByte1 = MIDIEvents::GetDataByte1FromEvent(midiData);
@@ -953,7 +968,7 @@ void CModDoc::ProcessMIDI(mpt::const_byte_span midiData, SAMPLEINDEX smp, INSTRU
 			return;
 		} else if(plugin != nullptr)
 		{
-			plugin->MidiSend(midiData);
+			plugin->MidiSendRealtime(midiData, timestamp);
 		}
 		break;
 
@@ -966,7 +981,7 @@ void CModDoc::ProcessMIDI(mpt::const_byte_span midiData, SAMPLEINDEX smp, INSTRU
 			return;
 		} else if(plugin != nullptr)
 		{
-			plugin->MidiSend(midiData);
+			plugin->MidiSendRealtime(midiData, timestamp);
 		}
 		break;
 
@@ -987,7 +1002,7 @@ void CModDoc::ProcessMIDI(mpt::const_byte_span midiData, SAMPLEINDEX smp, INSTRU
 
 	if((TrackerSettings::Instance().midiSetup & MidiSetup::SendMidiToPlugins) && CMainFrame::GetMainFrame()->GetModPlaying() == this && plugin != nullptr)
 	{
-		plugin->MidiSend(midiData);
+		plugin->MidiSendRealtime(midiData, timestamp);
 		// Sending midi may modify the plug. For now, if MIDI data is not active sensing or aftertouch messages, set modified.
 		if(!mpt::span_elements_equal(midiData, MIDIEvents::System(MIDIEvents::sysActiveSense))
 			&& event != MIDIEvents::evPolyAftertouch && event != MIDIEvents::evChannelAftertouch
@@ -1002,6 +1017,7 @@ void CModDoc::ProcessMIDI(mpt::const_byte_span midiData, SAMPLEINDEX smp, INSTRU
 
 CHANNELINDEX CModDoc::PlayNote(PlayNoteParam &params, NoteToChannelMap *noteChannel)
 {
+	const auto timestamp = PreviewMidiTime();
 	CHANNELINDEX channel = GetNumChannels();
 
 	ModCommand::NOTE note = params.m_note;
@@ -1112,7 +1128,7 @@ CHANNELINDEX CModDoc::PlayNote(PlayNoteParam &params, NoteToChannelMap *noteChan
 					IMixPlugin *pPlugin = m_SndFile.m_MixPlugins[nPlugin - 1].pMixPlugin;
 					if(pPlugin != nullptr && pPlugin != pMainFrm->GetCurrentMidiSender())
 					{
-						pPlugin->MidiCommand(*pIns, pIns->NoteMap[note - NOTE_MIN], static_cast<uint16>(chn.nVolume), channel);
+						pPlugin->MidiCommand(*pIns, pIns->NoteMap[note - NOTE_MIN], static_cast<uint16>(chn.nVolume), channel, timestamp);
 					}
 				}
 			}
@@ -1151,6 +1167,7 @@ CHANNELINDEX CModDoc::PlayNote(PlayNoteParam &params, NoteToChannelMap *noteChan
 
 bool CModDoc::NoteOff(UINT note, bool fade, INSTRUMENTINDEX ins, CHANNELINDEX currentChn)
 {
+	const auto timestamp = PreviewMidiTime();
 	CriticalSection cs;
 
 	const ModInstrument *pIns = nullptr;
@@ -1188,7 +1205,7 @@ bool CModDoc::NoteOff(UINT note, bool fade, INSTRUMENTINDEX ins, CHANNELINDEX cu
 			&& pChn->lastMidiNoteWithoutArp == pIns->NoteMap[note - NOTE_MIN]
 			&& pPlugin != mainFrm->GetCurrentMidiSender())
 		{
-			pPlugin->MidiCommand(*pIns, pIns->NoteMap[note - NOTE_MIN] | IMixPlugin::MIDI_NOTE_OFF, 0, currentChn);
+			pPlugin->MidiCommand(*pIns, pIns->NoteMap[note - NOTE_MIN] | IMixPlugin::MIDI_NOTE_OFF, 0, i, timestamp);
 			pChn->lastMidiNoteWithoutArp = NOTE_NONE;
 			found = true;
 		}
