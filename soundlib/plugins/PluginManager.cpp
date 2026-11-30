@@ -661,8 +661,9 @@ VSTPluginLib *CVstPluginManager::FindPlugin(const SNDMIXPLUGIN &mixPlugin) const
 }
 
 
-bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &sndFile)
+bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &sndFile, mpt::ustring *loadError)
 {
+	if(loadError) loadError->clear();
 	auto *pFound = FindPlugin(mixPlugin);
 	if(!pFound)
 		return false;
@@ -682,7 +683,7 @@ bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &snd
 		bool maskCrashes = TrackerSettings::Instance().BrokenPluginsWorkaroundVSTMaskAllCrashes;
 
 		unsigned long exception = 0;
-		auto loadResult = CVstPlugin::LoadPlugin(maskCrashes, *pFound, TrackerSettings::Instance().bridgeAllPlugins ? CVstPlugin::BridgeMode::ForceBridgeWithFallback : CVstPlugin::BridgeMode::Automatic, exception);
+		auto loadResult = CVstPlugin::LoadPlugin(maskCrashes, *pFound, TrackerSettings::Instance().bridgeAllPlugins ? CVstPlugin::BridgeMode::ForceBridgeWithFallback : CVstPlugin::BridgeMode::Automatic, exception, loadError);
 		Vst::AEffect *pEffect = loadResult.effect;
 
 		if(pEffect != nullptr)
@@ -706,7 +707,8 @@ bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &snd
 		if(!plugin && loadResult.library)
 		{
 			FreeLibrary(loadResult.library);
-			CVstPluginManager::ReportPlugException(MPT_UFORMAT("Unable to create plugin \"{}\"!\n")(pFound->libraryName));
+			if(!loadError)
+				CVstPluginManager::ReportPlugException(MPT_UFORMAT("Unable to create plugin \"{}\"!\n")(pFound->libraryName));
 		}
 	}
 #endif // MPT_WITH_VST
@@ -714,15 +716,20 @@ bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &snd
 #ifdef MODPLUG_TRACKER
 	CriticalSection cs;
 #endif
-	if(plugin)
-		pFound->InsertPluginInstanceIntoList(*plugin);
 	mixPlugin.pMixPlugin = plugin;
-	// If filename matched during load but plugin ID didn't (or vice versa), make sure it's updated.
+	if(!plugin)
+	{
+		if(loadError && loadError->empty())
+			*loadError = U_("The registered plugin could not be initialized.");
+		return false;
+	}
+	pFound->InsertPluginInstanceIntoList(*plugin);
+	// Reconcile the saved identity only after the plugin has been created.
 	mixPlugin.Info.dwPluginId1 = pFound->pluginId1;
 	mixPlugin.Info.dwPluginId2 = pFound->pluginId2;
 	mixPlugin.Info.szLibraryName = pFound->libraryName.ToUTF8();
 
-	return plugin != nullptr;
+	return true;
 }
 
 
@@ -735,11 +742,11 @@ void CVstPluginManager::PublishInitializedPlugin(SNDMIXPLUGIN &slot, IMixPlugin 
 	// All bridge requests have finished before touching shared metadata.
 	factory.WriteToCache();
 	CriticalSection cs;
-	factory.InsertPluginInstanceIntoList(plugin);
-	slot.pMixPlugin = &plugin;
 	slot.Info.dwPluginId1 = factory.pluginId1;
 	slot.Info.dwPluginId2 = factory.pluginId2;
 	slot.Info.szLibraryName = factory.libraryName.ToUTF8();
+	factory.InsertPluginInstanceIntoList(plugin);
+	slot.pMixPlugin = &plugin;
 }
 #endif
 

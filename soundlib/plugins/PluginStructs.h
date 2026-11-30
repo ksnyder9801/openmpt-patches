@@ -136,6 +136,7 @@ struct SNDMIXPLUGIN
 	void SetOutputPlugin(PLUGINDEX plugin)
 		{ if(plugin < MAX_MIXPLUGINS) Info.dwOutputRouting = plugin + 0x80; else Info.dwOutputRouting = 0; }
 
+	void ReleaseInstance();
 	void Destroy();
 };
 

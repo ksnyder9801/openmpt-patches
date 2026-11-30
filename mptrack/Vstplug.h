@@ -19,6 +19,7 @@
 #include "../soundlib/Mixer.h"
 #include <VstDefinitions.h>
 #include <atomic>
+#include <bitset>
 #include <mutex>
 #include "plugins/VstEventQueue.h"
 #if defined(MODPLUG_TRACKER)
@@ -112,12 +113,12 @@ public:
 		std::vector<ShellPlugin> shellPlugins;
 	};
 
-	static LoadResult LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception);
+	static LoadResult LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception, mpt::ustring *loadError = nullptr);
 	static bool SelectShellPlugin(bool maskCrashes, LoadResult &loadResult, const VSTPluginLib &plugin);
 	static void GetPluginMetadata(bool maskCrashes, LoadResult &loadResult, VSTPluginLib &plugin);
 
 protected:
-	static std::pair<Vst::AEffect *, Vst::MainProc> LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode);
+	static std::pair<Vst::AEffect *, Vst::MainProc> LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode, mpt::ustring *loadError);
 
 	void PrepareInitialize();
 	void Initialize(bool alreadyOpen = false);
@@ -172,7 +173,7 @@ public:
 	void SaveAllParameters() override;
 	void RestoreAllParameters(int32 program) override;
 #ifdef MODPLUG_TRACKER
-	static void InitializePluginsOnLoad(CSoundFile &sndFile);
+	static std::bitset<MAX_MIXPLUGINS> InitializePluginsOnLoad(CSoundFile &sndFile);
 	static bool SaveAllParametersParallel(CSoundFile &sndFile);
 #endif
 	void Process(float *pOutL, float *pOutR, uint32 numFrames) override;

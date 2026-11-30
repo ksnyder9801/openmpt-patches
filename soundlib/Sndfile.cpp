@@ -26,6 +26,7 @@
 #include "mpt/io/io.hpp"
 #include "mpt/io/io_stdstream.hpp"
 #include "mpt/random/seed.hpp"
+#include <bitset>
 
 #ifdef MODPLUG_TRACKER
 #include "../mptrack/Mainfrm.h"
@@ -734,6 +735,7 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 	mpt::ustring notFoundText;
 #endif // MODPLUG_TRACKER
 	std::vector<const SNDMIXPLUGININFO *> notFoundIDs;
+	std::bitset<MAX_MIXPLUGINS> failedPlugins;
 	bool initializedWithDialog = false;
 #if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
 	initializedWithDialog = theApp.InGuiThread();
@@ -742,7 +744,7 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 	if((loadFlags & (loadPluginData | loadPluginInstance)) == (loadPluginData | loadPluginInstance))
 	{
 #if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
-		if(initializedWithDialog) CVstPlugin::InitializePluginsOnLoad(*this);
+		if(initializedWithDialog) failedPlugins = CVstPlugin::InitializePluginsOnLoad(*this);
 #endif
 		for(PLUGINDEX plug = 0; plug < MAX_MIXPLUGINS; plug++)
 		{
@@ -750,7 +752,8 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 			if(plugin.IsValidPlugin())
 			{
 #ifdef MODPLUG_TRACKER
-				// Provide some visual feedback
+				// The modal loader already reported progress for these slots.
+				if(!initializedWithDialog)
 				{
 					mpt::ustring s = MPT_UFORMAT("Loading Plugin FX{}: {} ({})")(
 						mpt::ufmt::dec0<2>(plug + 1),
@@ -775,7 +778,7 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 						if(!plugin.pMixPlugin->GetNumInputChannels())
 							plugin.SetExpandedMix(false);
 					}
-				} else
+				} else if(!failedPlugins[plug])
 				{
 					// Plugin not found - add to list
 					bool found = std::find_if(notFoundIDs.cbegin(), notFoundIDs.cend(),

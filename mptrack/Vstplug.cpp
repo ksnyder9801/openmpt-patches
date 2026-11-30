@@ -39,6 +39,7 @@
 #include "../soundlib/plugins/PluginManager.h"
 #include "../soundlib/Sndfile.h"
 #include "mpt/string/utility.hpp"
+#include "mpt/system_error/system_error.hpp"
 #include <stdexcept>
 #include <mutex>
 #include <map>
@@ -124,7 +125,7 @@ static bool IsBridged(const AEffect &effect)
 }
 
 
-std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode)
+std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode, mpt::ustring *loadError)
 {
 	const mpt::PathString &pluginPath = plugin.dllPath;
 
@@ -164,6 +165,11 @@ std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool mas
 			}
 		} catch(BridgeWrapper::BridgeNotFoundException &)
 		{
+			if(loadError)
+			{
+				*loadError = U_("The configured plugin bridge is unavailable.");
+				return {};
+			}
 			// Try normal loading
 			if(!isNative)
 			{
@@ -172,6 +178,11 @@ std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool mas
 			}
 		} catch(BridgeWrapper::BridgeException &e)
 		{
+			if(loadError)
+			{
+				*loadError = mpt::get_exception_text<mpt::ustring>(e);
+				return {};
+			}
 			// If there was some error, don't try normal loading as well... unless the user really wants it.
 			if(isNative)
 			{
@@ -188,6 +199,11 @@ std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool mas
 				return {nullptr, nullptr};
 			}
 		}
+		if(loadError)
+		{
+			*loadError = U_("The configured plugin bridge could not initialize the plugin.");
+			return {};
+		}
 		// If plugin was marked to use the plugin bridge but this somehow doesn't work (e.g. because the bridge is missing),
 		// disable the plugin bridge for this plugin.
 		plugin.useBridge = false;
@@ -202,13 +218,20 @@ std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool mas
 		DWORD exception = SETryOrError(maskCrashes, [&](){ library = LoadLibrary(pluginPath.AsNative().c_str()); });
 		if(exception)
 		{
-			CVstPluginManager::ReportPlugException(MPT_UFORMAT("Exception caught while loading {}")(pluginPath));
+			auto message = MPT_UFORMAT("Exception caught while loading {}")(pluginPath);
+			if(loadError) *loadError = std::move(message);
+			else CVstPluginManager::ReportPlugException(message);
 			return {nullptr, nullptr};
 		}
 	}
 	if(library == nullptr)
 	{
 		DWORD error = GetLastError();
+		if(loadError)
+		{
+			*loadError = mpt::windows::GetErrorMessage(error);
+			return {};
+		}
 		if(error == ERROR_MOD_NOT_FOUND)
 		{
 			return {nullptr, nullptr};
@@ -255,14 +278,19 @@ std::pair<Vst::AEffect *, Vst::MainProc> CVstPlugin::LoadPluginInternal(bool mas
 }
 
 
-CVstPlugin::LoadResult CVstPlugin::LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception)
+CVstPlugin::LoadResult CVstPlugin::LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception, mpt::ustring *loadError)
 {
 	LoadResult result{};
-	auto [effectPtr, mainProc] = LoadPluginInternal(maskCrashes, plugin, result.library, bridgeMode);
+	auto [effectPtr, mainProc] = LoadPluginInternal(maskCrashes, plugin, result.library, bridgeMode, loadError);
 	result.effect = effectPtr;
 	result.mainProc = mainProc;
 	if(!IsValidPlugin(result.effect))
+	{
+		result.effect = nullptr;
+		if(loadError && loadError->empty())
+			*loadError = U_("The DLL did not return a valid VST plugin.");
 		return result;
+	}
 
 	Vst::AEffect *effect = result.effect;
 	result.magic = effect->magic;
@@ -287,9 +315,11 @@ CVstPlugin::LoadResult CVstPlugin::LoadPlugin(bool maskCrashes, VSTPluginLib &pl
 	{
 		if(!requestedShellPluginFound)
 		{
+			DispatchSEH(maskCrashes, *result.effect, Vst::effClose, 0, 0, nullptr, 0.0f, exception);
 			result.effect = nullptr;
-			Reporting::Error(MPT_UFORMAT("The shell plugin \"{}\" does not contain \"{}\".")
-				(plugin.dllPath.ToUnicode(), plugin.libraryName));
+			auto message = MPT_UFORMAT("The shell plugin \"{}\" does not contain \"{}\".")(plugin.dllPath.ToUnicode(), plugin.libraryName);
+			if(loadError) *loadError = std::move(message);
+			else Reporting::Error(message);
 		} else
 		{
 			SelectShellPlugin(maskCrashes, result, plugin);
@@ -2065,6 +2095,7 @@ class PluginRestoreDialog final : public CProgressDialog
 	{
 		SNDMIXPLUGIN *slot;
 		VSTPluginLib *factory;
+		SNDMIXPLUGININFO savedInfo;
 		std::unique_ptr<CVstPlugin> plugin;
 		CVstPlugin::LoadResult loaded;
 		Stage stage = Stage::Waiting;
@@ -2100,7 +2131,7 @@ public:
 		{
 			if(!slot.IsValidPlugin()) continue;
 			auto *factory = manager->FindPlugin(slot);
-			m_tasks.push_back({&slot, factory});
+			m_tasks.push_back({&slot, factory, slot.Info});
 			auto &task = m_tasks.back();
 			task.asyncBridge = m_bridgeLimit && !slot.pMixPlugin && factory && !factory->Create
 							&& (factory->useBridge || TrackerSettings::Instance().bridgeAllPlugins)
@@ -2116,8 +2147,8 @@ public:
 	{
 		for(auto &task : m_tasks)
 		{
-			if(!task.slot->pMixPlugin) CreateMixPluginProc(*task.slot, m_sndFile);
-			if(task.slot->pMixPlugin) task.slot->pMixPlugin->RestoreAllParameters(task.slot->defaultProgram);
+			RestoreSynchronousTask(task);
+			if(m_exception) break;
 		}
 	}
 	void Run() override
@@ -2143,9 +2174,13 @@ public:
 		m_launchFinished = true;
 		CheckCompletion();
 	}
-	void RethrowException() const
+	std::bitset<MAX_MIXPLUGINS> GetFailedSlots() const
 	{
 		if(m_exception) std::rethrow_exception(m_exception);
+		std::bitset<MAX_MIXPLUGINS> failed;
+		for(const auto &task : m_tasks)
+			if(task.stage == Stage::Failed) failed.set(task.slot - &m_sndFile.m_MixPlugins[0]);
+		return failed;
 	}
 protected:
 	BOOL OnInitDialog() override
@@ -2178,6 +2213,71 @@ protected:
 		if(task.factory && !task.factory->dllPath.empty()) return task.factory->dllPath.GetFilename().ToUnicode();
 		return task.slot->GetLibraryName();
 	}
+	void FailTask(Task &task, std::exception_ptr error)
+	{
+		task.stage = Stage::Failed;
+		try
+		{
+			// Poll only fails after the remote request returned or its process exited.
+			// Release the requests before the effect or the wrapper that owns their memory.
+			task.chunk.reset();
+			task.open.reset();
+			task.bridge.reset();
+			if(task.plugin)
+				task.plugin.reset();
+			else if(task.loaded.effect && task.loaded.effect->dispatcher)
+				task.loaded.effect->dispatcher(task.loaded.effect, effClose, 0, 0, nullptr, 0);
+			task.loaded.effect = nullptr;
+			task.slot->ReleaseInstance();
+			task.slot->Info = task.savedInfo;
+			try
+			{
+				std::rethrow_exception(error);
+			} catch(const std::runtime_error &e)
+			{
+				m_sndFile.AddToLog(LogWarning, MPT_UFORMAT("FX{} ({}) was left offline. {}")(
+					mpt::ufmt::dec0<2>(task.slot - &m_sndFile.m_MixPlugins[0] + 1), task.slot->GetLibraryName(), mpt::get_exception_text<mpt::ustring>(e)));
+			}
+		} catch(...)
+		{
+			// Host failures such as out-of-memory still drain outstanding requests and abort the load.
+			if(!m_exception) m_exception = std::current_exception();
+		}
+	}
+	void RestoreSynchronousTask(Task &task)
+	{
+		const auto setStage = [this, &task](Stage stage)
+		{
+			task.stage = stage;
+			if(GetSafeHwnd())
+			{
+				UpdateProgress();
+				UpdateWindow();
+			}
+		};
+		try
+		{
+			setStage(Stage::Creating);
+			if(!task.slot->pMixPlugin)
+			{
+				mpt::ustring error;
+				if(!theApp.GetPluginManager()->CreateMixPlugin(*task.slot, m_sndFile, &error) && !error.empty())
+					throw mpt::runtime_error(std::move(error));
+			}
+			if(auto *plugin = task.slot->pMixPlugin)
+			{
+				setStage(Stage::Restoring);
+				plugin->RestoreAllParameters(task.slot->defaultProgram);
+				auto *vst = dynamic_cast<CVstPlugin *>(plugin);
+				if(vst && vst->isBridged && BridgeWrapper::HasFailed(vst->m_Effect))
+					throw BridgeWrapper::BridgeException(U_("The plugin bridge failed during initialization."));
+			}
+			task.stage = Stage::Finished;
+		} catch(...)
+		{
+			FailTask(task, std::current_exception());
+		}
+	}
 	void RunNextSynchronous()
 	{
 		if(m_syncRunning || m_syncFinished || m_finalized || m_bridgePolling) return;
@@ -2202,28 +2302,7 @@ protected:
 		auto &task = m_tasks[m_nextSync++];
 		m_syncRunning = true;
 		m_currentSync = &task;
-		try
-		{
-			const int slot = static_cast<int>(task.slot - &m_sndFile.m_MixPlugins[0]);
-			const int id = task.factory ? task.factory->pluginId2 : 0;
-			task.stage = Stage::Creating;
-			UpdateProgress();
-			UpdateWindow();
-			{
-				if(!task.slot->pMixPlugin) CreateMixPluginProc(*task.slot, m_sndFile);
-			}
-			task.stage = Stage::Restoring;
-			UpdateProgress();
-			UpdateWindow();
-			{
-				if(task.slot->pMixPlugin) task.slot->pMixPlugin->RestoreAllParameters(task.slot->defaultProgram);
-			}
-			task.stage = Stage::Finished;
-		} catch(...)
-		{
-			task.stage = Stage::Failed;
-			if(!m_exception) m_exception = std::current_exception();
-		}
+		RestoreSynchronousTask(task);
 		++m_completed;
 		m_currentSync = nullptr;
 		m_syncRunning = false;
@@ -2295,18 +2374,7 @@ protected:
 				++m_completed;
 			} catch(...)
 			{
-				// Poll only throws after the remote call has completed or its process has
-				// exited. Other in-flight requests keep draining before the dialog closes.
-				task.chunk.reset();
-				task.open.reset();
-				task.bridge.reset();
-				if(!task.plugin && task.loaded.effect)
-				{
-					task.loaded.effect->dispatcher(task.loaded.effect, effClose, 0, 0, nullptr, 0);
-					task.loaded.effect = nullptr;
-				}
-				task.stage = Stage::Failed;
-				if(!m_exception) m_exception = std::current_exception();
+				FailTask(task, std::current_exception());
 				++m_completed;
 			}
 		}
@@ -2326,10 +2394,9 @@ protected:
 					++active;
 				} catch(...)
 				{
-					task.stage = Stage::Failed;
+					FailTask(task, std::current_exception());
 					++m_completed;
-					m_exception = std::current_exception();
-					break;
+					if(m_exception) break;
 				}
 			}
 		} else
@@ -2350,7 +2417,7 @@ protected:
 		struct Counts
 		{
 			mpt::ustring name;
-			size_t total = 0, finished = 0, running = 0;
+			size_t total = 0, finished = 0, running = 0, failed = 0;
 			bool ui = false;
 		};
 		std::map<mpt::ustring, Counts> libraries;
@@ -2375,6 +2442,7 @@ protected:
 			const bool finished = stage == Stage::Finished || stage == Stage::Failed;
 			const bool running = stage == Stage::Creating || stage == Stage::Restoring;
 			count.finished += finished;
+			count.failed += stage == Stage::Failed;
 			count.running += running;
 			if(running) addLoading(task);
 		}
@@ -2389,9 +2457,11 @@ protected:
 		for(const auto &[key, count] : libraries)
 		{
 			MPT_UNREFERENCED_PARAMETER(key);
-			lines.push_back(MPT_UFORMAT("{}{}: {} ({} of {})")(count.name, count.ui ? U_(" (UI)") : U_(""), count.finished == count.total ? U_("done") : count.running ? U_("loading")
-																																									   : U_("waiting"),
-															   count.finished, count.total));
+			const auto status = count.finished == count.total ? U_("done") : count.running ? U_("loading") : U_("waiting");
+			auto line = MPT_UFORMAT("{}{}: {} ({} of {})")(count.name, count.ui ? U_(" (UI)") : U_(""), status, count.finished, count.total);
+			if(count.failed)
+				line += MPT_UFORMAT(", {} offline")(count.failed);
+			lines.push_back(std::move(line));
 		}
 		if(lines != m_libraryLines)
 		{
@@ -2420,19 +2490,22 @@ protected:
 		// and shared factory metadata exclusively on the loading/UI thread.
 		if(!m_exception)
 		{
-			try
+			for(auto &task : m_tasks)
 			{
-				for(auto &task : m_tasks)
-					if(task.plugin)
-					{
-						if(task.asyncBridge) CVstPlugin::GetPluginMetadata(TrackerSettings::Instance().BrokenPluginsWorkaroundVSTMaskAllCrashes, task.loaded, *task.factory);
-						task.plugin->m_loadingState = false;
-						theApp.GetPluginManager()->PublishInitializedPlugin(*task.slot, *task.plugin, task.loaded.magic, task.loaded.uniqueID);
-						task.plugin.release();
-					}
-			} catch(...)
-			{
-				m_exception = std::current_exception();
+				if(!task.plugin) continue;
+				try
+				{
+					CVstPlugin::GetPluginMetadata(TrackerSettings::Instance().BrokenPluginsWorkaroundVSTMaskAllCrashes, task.loaded, *task.factory);
+					if(BridgeWrapper::HasFailed(*task.loaded.effect))
+						throw BridgeWrapper::BridgeException(U_("The plugin bridge failed during initialization."));
+					task.plugin->m_loadingState = false;
+					theApp.GetPluginManager()->PublishInitializedPlugin(*task.slot, *task.plugin, task.loaded.magic, task.loaded.uniqueID);
+					task.plugin.release();
+				} catch(...)
+				{
+					FailTask(task, std::current_exception());
+					if(m_exception) break;
+				}
 			}
 		}
 		EndDialog(m_exception ? IDCANCEL : IDOK);
@@ -2461,14 +2534,14 @@ protected:
 	}
 };
 
-void CVstPlugin::InitializePluginsOnLoad(CSoundFile &sndFile)
+std::bitset<MAX_MIXPLUGINS> CVstPlugin::InitializePluginsOnLoad(CSoundFile &sndFile)
 {
 	PluginRestoreDialog dialog{sndFile};
 	if(!dialog.HasTasks() || !theApp.InGuiThread())
 		dialog.InitializeSynchronously();
 	else if(dialog.DoModal() == -1)
 		dialog.InitializeSynchronously();
-	dialog.RethrowException();
+	return dialog.GetFailedSlots();
 }
 #endif  // MODPLUG_TRACKER
 
