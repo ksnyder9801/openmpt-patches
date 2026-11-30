@@ -1,4 +1,5 @@
 // Build separately; no tracker/plugin state is needed for these hook tests.
+#ifdef MPT_KONTAKT_CACHE_STANDALONE_TEST
 #define NOMINMAX
 #include <windows.h>
 #include <cstdint>
@@ -93,3 +94,4 @@ int main()
 	FreeLibrary(module);
 	std::puts("PASS: hashes, unknown images, exact caller filtering, passthrough, directory cache, exclusions, errors, thread passthrough, restore lifetime, import restoration");
 }
+#endif // MPT_KONTAKT_CACHE_STANDALONE_TEST

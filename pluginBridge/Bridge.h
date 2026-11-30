@@ -56,6 +56,9 @@ protected:
 	HANDLE m_audioThread = nullptr;
 	Event m_sigThreadExit;  // Signal to kill audio thread
 
+	bool m_kontaktDirectoryCache = false;
+	int m_kontaktDirectoryCacheVersion = -2;  // Unchecked until the first eligible restore.
+
 	bool m_needIdle = false;  // Plugin needs idle time
 
 public:
