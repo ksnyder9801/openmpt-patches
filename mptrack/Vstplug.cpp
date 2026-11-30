@@ -44,8 +44,8 @@ using namespace Vst;
 
 OPENMPT_NAMESPACE_BEGIN
 
-static VstTimeInfo g_timeInfoFallback = {};
-static int32 g_shellPluginToLoad = 0;
+static thread_local VstTimeInfo g_timeInfoFallback = {};
+static thread_local int32 g_shellPluginToLoad = 0;
 
 #ifdef MPT_ALL_LOGGING
 #define VST_LOG
@@ -1564,7 +1564,8 @@ void CVstPlugin::ReceiveVSTEvents(const VstEvents *events)
 
 const char *CVstPlugin::WorkerFallbackReason() const
 {
-	if(isBridged) return "Bridged plugin";
+	if(isBridged)
+		if(const auto reason = BridgeWrapper::WorkerFallbackReason(m_Effect)) return reason;
 	if(const auto reason = m_workerState.Reason()) return reason;
 	if(!m_isInitialized) return "Plugin not initialized";
 	if(m_recordMIDIOut) return "MIDI output recording";
@@ -1579,8 +1580,17 @@ const char *CVstPlugin::WorkerFallbackReason() const
 
 void CVstPlugin::ProcessOnWorker(float *outL, float *outR, uint32 frames, PluginStereoDelay &delay)
 {
+	const BridgeWrapper::AudioThreadScope bridgeAudioThread{isBridged};
 	m_workerActive.store(true);
-	try { ProcessWithDryDelay(outL, outR, frames, delay); }
+	try
+	{
+		ProcessWithDryDelay(outL, outR, frames, delay);
+		if(isBridged && BridgeWrapper::AudioFailed(m_Effect))
+		{
+			Bypass();
+			ReportPlugException(U_("The plugin bridge failed during worker processing. The plugin has been bypassed."));
+		}
+	}
 	catch(...) { m_workerActive.store(false); throw; }
 	m_workerActive.store(false);
 }
@@ -1733,7 +1743,8 @@ void CVstPlugin::Process(float *pOutL, float *pOutR, uint32 numFrames)
 		// If the I/O format of the bridge changed in the meanwhile, update it now.
 		if(isBridged && Dispatch(effVendorSpecific, kVendorOpenMPT, kCloseOldProcessingMemory, nullptr, 0.0f) != 0)
 		{
-			InitializeIOBuffers();
+			// Rebuild only after all workers finish, under the normal audio lock.
+			MasterCallBack(&m_Effect, audioMasterIOChanged, 0, 0, nullptr, 0.0f);
 		}
 	}
 
