@@ -17,11 +17,6 @@
 #include "Moddoc.h"
 #include "../soundlib/Snd_defs.h"
 
-namespace Gdiplus
-{
-class Graphics;
-}
-
 OPENMPT_NAMESPACE_BEGIN
 
 #define INSSTATUS_DRAGGING		0x01
@@ -176,7 +171,8 @@ protected:
 	void UpdateNcButtonState();
 	void PlayNote(ModCommand::NOTE note);
 	void UpdateRenderMetrics();
-	void DrawGrid(Gdiplus::Graphics &graphics, uint32 speed);
+	void DrawGrid(uint32 speed);
+	void DrawEnvelope(uint32 speed);
 	void UpdateIndicator();
 	void UpdateIndicator(int tick, int val);
 	CString EnvValueToString(int tick, int val) const;
