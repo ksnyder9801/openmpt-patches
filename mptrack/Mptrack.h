@@ -114,6 +114,7 @@ struct DRAGONDROP
 	InsertType insertType = InsertType::Unspecified;
 	uint32 dropItem = 0;
 	LPARAM dropParam = 0;
+	std::optional<CPoint> screenPoint;  // Present for a mouse drag from the tree.
 
 	mpt::PathString GetPath() const
 	{
@@ -500,6 +501,7 @@ CString FormatOrderRow(uint32 value);
 bool ValidateMacroString(CEdit &wnd, const std::string_view prevMacro, bool isParametric, bool allowVariables, bool allowMultiline);
 
 mpt::ustring ConstructSampleFormatFileFilter(bool includeRaw);
+bool IsSampleFileExtension(const mpt::PathString &extension);
 
 
 ///////////////////////////////////////////////////

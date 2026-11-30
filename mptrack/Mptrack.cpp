@@ -2818,6 +2818,7 @@ static constexpr std::pair<const mpt::uchar*, const mpt::uchar*> SampleFormats[]
 #endif  // MPT_ENABLE_MP3_SAMPLES
 	{ UL_("XI Samples (*.xi)"), UL_("*.xi") },
 	{ UL_("Impulse Tracker Samples (*.its)"), UL_("*.its") },
+	{ UL_("Impulse Tracker Instruments (*.iti)"), UL_("*.iti") },
 	{ UL_("Scream Tracker Samples (*.s3i,*.smp)"), UL_("*.s3i;*.smp") },
 	{ UL_("OPL Instruments (*.sb0,*.sb2,*.sbi)"), UL_("*.sb0;*.sb2;*.sbi") },
 	{ UL_("GF1 Patches (*.pat)"), UL_("*.pat") },
@@ -2829,22 +2830,31 @@ static constexpr std::pair<const mpt::uchar*, const mpt::uchar*> SampleFormats[]
 };
 
 
-mpt::ustring ConstructSampleFormatFileFilter(bool includeRaw)
+static mpt::ustring SampleFormatExtensions(const std::vector<FileType> &mediaFoundationTypes)
 {
-	mpt::ustring s = U_("All Samples (*.wav,*.flac,*.xi,*.its,*.s3i,*.sbi,...)|");
-	bool first = true;
+	mpt::ustring s;
 	for (const auto& [name, exts] : SampleFormats)
 	{
-		if (!first)
+		if (!s.empty())
 			s += U_(";");
-		else
-			first = false;
 		s += exts;
 	}
-#if defined(MPT_WITH_MEDIAFOUNDATION)
-	std::vector<FileType> mediaFoundationTypes = CSoundFile::GetMediaFoundationFileTypes();
-	s += ToFilterOnlyString(mediaFoundationTypes, true).ToUnicode();
-#endif
+	s += ToFilterOnlyString(FileType(mediaFoundationTypes), true).ToUnicode();
+	return s;
+}
+
+
+bool IsSampleFileExtension(const mpt::PathString &extension)
+{
+	static const auto extensions = mpt::split(mpt::ToLowerCaseAscii(SampleFormatExtensions(CSoundFile::GetMediaFoundationFileTypes())), U_(";"));
+	return mpt::contains(extensions, U_("*") + mpt::ToLowerCaseAscii(extension.ToUnicode()));
+}
+
+
+mpt::ustring ConstructSampleFormatFileFilter(bool includeRaw)
+{
+	const auto mediaFoundationTypes = CSoundFile::GetMediaFoundationFileTypes();
+	mpt::ustring s = U_("All Samples (*.wav,*.flac,*.xi,*.its,*.s3i,*.sbi,...)|") + SampleFormatExtensions(mediaFoundationTypes);
 	if (includeRaw)
 	{
 		s += U_(";*.raw;*.snd;*.pcm;*.sam");
@@ -2855,9 +2865,7 @@ mpt::ustring ConstructSampleFormatFileFilter(bool includeRaw)
 		s += name + U_("|");
 		s += exts + U_("|");
 	}
-#if defined(MPT_WITH_MEDIAFOUNDATION)
 	s += ToFilterString(mediaFoundationTypes, FileTypeFormatShowExtensions).ToUnicode();
-#endif
 	if (includeRaw)
 	{
 		s += U_("Raw Samples (*.raw,*.snd,*.pcm,*.sam)|*.raw;*.snd;*.pcm;*.sam|");

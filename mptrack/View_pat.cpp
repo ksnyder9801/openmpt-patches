@@ -28,10 +28,13 @@
 #include "resource.h"
 #include "SampleEditorDialogs.h"  // For amplification dialog (which is re-used from sample editor)
 #include "WindowMessages.h"
+#include "../common/FileReader.h"
 #include "../common/misc_util.h"
 #include "../soundlib/MIDIEvents.h"
 #include "../soundlib/mod_specifications.h"
 #include "../soundlib/plugins/PlugInterface.h"
+#include "mpt/io_file/inputfile.hpp"
+#include "mpt/io_file_read/inputfile_filecursor.hpp"
 
 #include <algorithm>
 
@@ -169,6 +172,7 @@ CViewPattern::~CViewPattern()
 void CViewPattern::OnInitialUpdate()
 {
 	CModScrollView::OnInitialUpdate();
+	m_fileDropTarget.Register(this);
 	EnableToolTips();
 	m_chnState.assign(GetDocument()->GetNumChannels(), {});
 	m_splitActiveNoteChannel.fill(NOTE_CHANNEL_MAP_INVALID);
@@ -200,6 +204,246 @@ void CViewPattern::OnInitialUpdate()
 		m_visibleColumns.reset(PatternCursor::volumeColumn);
 
 	CMainFrame::GetMainFrame()->SetMidiRecordCallback(this, MidiTransformers::Sustain | MidiTransformers::Transpose);
+}
+
+
+ModCommand CViewPattern::SampleDrop::MakeCommand(ModCommand command) const
+{
+	if(command.IsPcNote())
+		command = {};  // The volume and effect bytes hold plugin automation data.
+	command.note = NOTE_MIDDLEC;
+	command.instr = instrument;
+	return command;
+}
+
+
+bool CViewPattern::FindSampleDropSlots()
+{
+	const auto &sndFile = GetDocument()->GetSoundFile();
+	m_sampleDrop.sample = sndFile.GetNextFreeSample();
+	const auto instrument = (sndFile.GetNumInstruments() || sndFile.GetType() == MOD_TYPE_XM)
+		? sndFile.GetNextFreeInstrument() : m_sampleDrop.sample;
+	if(m_sampleDrop.sample == SAMPLEINDEX_INVALID || instrument > std::numeric_limits<ModCommand::INSTR>::max())
+		return false;
+	m_sampleDrop.instrument = static_cast<ModCommand::INSTR>(instrument);
+	return true;
+}
+
+
+void CViewPattern::LoadSampleDrop()
+{
+	m_sampleDrop.triedLoading = true;
+	if(!IsSampleFileExtension(m_sampleDrop.path.GetFilenameExtension()) || !FindSampleDropSlots())
+		return;
+	mpt::IO::InputFile input(m_sampleDrop.path, TrackerSettings::Instance().MiscCacheCompleteFileBeforeLoading);
+	if(!input.IsValid())
+		return;
+	FileReader file = GetFileReader(input);
+	auto source = std::make_unique<CSoundFile>();
+	source->Create(GetDocument()->GetModType(), 0, nullptr);
+	if(!source->ReadSampleFromFile(1, file, TrackerSettings::Instance().m_MayNormalizeSamplesOnLoad))
+		return;
+	auto &sample = source->GetSample(1);
+	if(!sample.HasSampleData())
+		return;
+	if(source->m_szNames[1].empty())
+		source->m_szNames[1] = m_sampleDrop.path.GetFilenameBase().ToLocale();
+	if(sample.filename.empty())
+		sample.filename = m_sampleDrop.path.GetFilename().ToLocale();
+	if(source->GetType() == MOD_TYPE_XM && !sample.uFlags[CHN_PANNING])
+	{
+		sample.nPan = 128;
+		sample.uFlags.set(CHN_PANNING);
+	}
+	sample.uFlags.reset(SMP_KEEPONDISK);
+	m_sampleDrop.source = std::move(source);
+}
+
+
+void CViewPattern::SetSampleDropCell(std::optional<PatternCursor> cell)
+{
+	if(cell == m_sampleDrop.cell)
+		return;
+	for(const auto &pos : {m_sampleDrop.cell, cell})
+	{
+		if(!pos)
+			continue;
+		CRect rect;
+		GetClientRect(rect);
+		const auto start = GetPointFromPosition(*pos);
+		rect.top = std::max<LONG>(m_szHeader.cy, start.y - GetSmoothScrollOffset());
+		rect.left = start.x;
+		rect.right = start.x + GetChannelWidth();
+		InvalidateRect(rect, FALSE);
+	}
+	m_sampleDrop.cell = cell;
+}
+
+
+bool CViewPattern::UpdateSampleDrop(CPoint point)
+{
+	const auto &sndFile = GetDocument()->GetSoundFile();
+	CRect client;
+	GetClientRect(client);
+	std::optional<PatternCursor> cell;
+	if(!m_sampleDrop.path.empty() && IsEditingEnabled() && sndFile.Patterns.IsValidPat(m_nPattern)
+		&& client.PtInRect(point) && point.x >= m_szHeader.cx && point.y >= m_szHeader.cy
+		&& point.y >= GetPointFromPosition(PatternCursor{}).y - GetSmoothScrollOffset())
+	{
+		auto cursor = GetPositionFromPoint(point);
+		if(cursor.GetRow() < sndFile.Patterns[m_nPattern].GetNumRows() && cursor.GetChannel() < sndFile.GetNumChannels())
+		{
+			if(!m_sampleDrop.triedLoading)
+				LoadSampleDrop();
+			if(m_sampleDrop.source)
+			{
+				cursor.RemoveColType();
+				cell = cursor;
+			}
+		}
+	}
+	SetSampleDropCell(cell);
+	return cell.has_value();
+}
+
+
+bool CViewPattern::CommitSampleDrop()
+{
+	if(!m_sampleDrop.cell || !FindSampleDropSlots())
+		return false;
+	const auto cursor = *m_sampleDrop.cell;
+	const auto smp = m_sampleDrop.sample;
+	const auto ins = m_sampleDrop.instrument;
+	auto &source = *m_sampleDrop.source;
+	auto &doc = *GetDocument();
+	auto &sndFile = doc.GetSoundFile();
+	if(source.GetType() != sndFile.GetType())
+		return false;
+
+	const bool needsInstrument = sndFile.GetNumInstruments() || sndFile.GetType() == MOD_TYPE_XM;
+	std::unique_ptr<ModInstrument> instrument;
+	if(needsInstrument)
+	{
+		instrument = std::make_unique<ModInstrument>(smp);
+		doc.InitializeInstrument(instrument.get());
+		instrument->name = source.m_szNames[1];
+	}
+	if(!PrepareUndo(cursor, cursor, "Drop Sample"))
+		return false;
+	{
+		CriticalSection cs;
+		if(source.GetSample(1).uFlags[CHN_ADLIB])
+			sndFile.InitOPL();
+		sndFile.SetSamplePath(smp, m_sampleDrop.path);
+		// Both songs use the destination format. Transfer the decoded waveform without copying or decoding it again.
+		std::swap(sndFile.GetSample(smp), source.GetSample(1));
+		sndFile.m_szNames[smp] = source.m_szNames[1];
+		sndFile.m_nSamples = std::max(sndFile.GetNumSamples(), smp);
+		if(instrument)
+		{
+			sndFile.Instruments[ins] = instrument.release();
+			sndFile.m_nInstruments = std::max<INSTRUMENTINDEX>(sndFile.GetNumInstruments(), ins);
+		}
+		auto &command = GetModCommand(cursor);
+		command = m_sampleDrop.MakeCommand(command);
+	}
+	SetSampleDropCell(std::nullopt);
+	doc.UpdateAllViews(nullptr, SampleHint(smp).Info().Data().Names());
+	if(needsInstrument)
+		doc.UpdateAllViews(nullptr, InstrumentHint(ins).Info().Envelope().Names());
+	SetCursorPosition(cursor);
+	SetModified();
+	return true;
+}
+
+
+DROPEFFECT CViewPattern::OnDragEnter(COleDataObject *data, DWORD keyState, CPoint point)
+{
+	OnDragLeave();
+	const auto drop = static_cast<HDROP>(data->GetGlobalData(CF_HDROP));
+	if(drop)
+	{
+		const auto count = ::DragQueryFileW(drop, UINT(-1), nullptr, 0);
+		m_openDroppedFiles = count > 0;
+		if(count == 1)
+		{
+			const auto size = ::DragQueryFileW(drop, 0, nullptr, 0) + 1;
+			std::vector<WCHAR> path(size);
+			if(::DragQueryFileW(drop, 0, path.data(), size))
+			{
+				auto file = mpt::PathString::FromNative(path.data());
+				if(IsSampleFileExtension(file.GetFilenameExtension()))
+				{
+					m_sampleDrop.path = std::move(file);
+					m_openDroppedFiles = false;
+				}
+			}
+		}
+		::DragFinish(drop);
+	}
+	return OnDragOver(data, keyState, point);
+}
+
+
+DROPEFFECT CViewPattern::OnDragOver(COleDataObject *, DWORD, CPoint point)
+{
+	return (m_openDroppedFiles || UpdateSampleDrop(point)) ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+}
+
+
+void CViewPattern::OnDragLeave()
+{
+	SetSampleDropCell(std::nullopt);
+	m_samplePreviewPeaks.erase(SAMPLEINDEX_INVALID);
+	m_sampleDrop = {};
+	m_openDroppedFiles = false;
+}
+
+
+BOOL CViewPattern::OnDrop(COleDataObject *data, DROPEFFECT effect, CPoint point)
+{
+	bool handled = false;
+	if(effect == DROPEFFECT_COPY && m_openDroppedFiles)
+	{
+		// The main frame owns ordinary file drops and releases the copied HDROP.
+		if(const auto drop = static_cast<HDROP>(data->GetGlobalData(CF_HDROP)))
+		{
+			handled = CMainFrame::GetMainFrame()->PostMessage(WM_DROPFILES, reinterpret_cast<WPARAM>(drop)) != FALSE;
+			if(!handled)
+				::DragFinish(drop);
+		}
+	} else if(effect == DROPEFFECT_COPY && UpdateSampleDrop(point))
+	{
+		handled = CommitSampleDrop();
+	}
+	OnDragLeave();
+	return handled ? TRUE : FALSE;
+}
+
+
+bool CViewPattern::OnDragonDrop(bool doDrop, const DRAGONDROP &dropInfo)
+{
+	if(dropInfo.dropType == DRAGONDROP_NOTHING)
+	{
+		OnDragLeave();
+		return false;
+	}
+	if(dropInfo.dropType != DRAGONDROP_SOUNDFILE || !dropInfo.screenPoint)
+		return false;
+	const auto path = dropInfo.GetPath();
+	if(path != m_sampleDrop.path)
+	{
+		OnDragLeave();
+		m_sampleDrop.path = path;
+	}
+	CPoint point = *dropInfo.screenPoint;
+	ScreenToClient(&point);
+	const bool canDrop = UpdateSampleDrop(point);
+	if(!doDrop)
+		return canDrop;
+	const bool handled = canDrop && CommitSampleDrop();
+	OnDragLeave();
+	return handled;
 }
 
 
