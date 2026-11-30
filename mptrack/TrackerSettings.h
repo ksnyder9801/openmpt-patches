@@ -989,6 +989,7 @@ public:
 	Setting<bool> BrokenPluginsWorkaroundSyncStartupCrashRecovery;
 	Setting<bool> BrokenPluginsWorkaroundVSTMaskAllCrashes;
 	Setting<bool> BrokenPluginsWorkaroundVSTNeverUnloadAnyPlugin;
+	Setting<bool> BrokenPluginsWorkaroundKontaktDirectoryCache;
 
 #if defined(MPT_ENABLE_UPDATE)
 

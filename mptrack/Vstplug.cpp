@@ -18,6 +18,7 @@
 #include "DefaultVstEditor.h"
 #include "ExceptionHandler.h"
 #include "Mainfrm.h"
+#include "KontaktDirectoryCache.h"
 #include "Moddoc.h"
 #include "Reporting.h"
 #include "TrackerSettings.h"
@@ -1771,6 +1772,17 @@ void CVstPlugin::SaveAllParameters()
 
 void CVstPlugin::RestoreAllParameters(int32 program)
 {
+#ifdef MODPLUG_TRACKER
+	std::optional<KontaktDirectoryCache::Scope> directoryCache;
+	if(!isBridged && TrackerSettings::Instance().BrokenPluginsWorkaroundKontaktDirectoryCache)
+	{
+		if(m_kontaktDirectoryCacheVersion == -2)
+			m_kontaktDirectoryCacheVersion = KontaktDirectoryCache::ValidateModule(m_hLibrary);
+		if(m_kontaktDirectoryCacheVersion >= 0)
+			directoryCache.emplace(m_hLibrary, m_kontaktDirectoryCacheVersion);
+	}
+#endif
+
 	if(m_pMixStruct != nullptr && m_pMixStruct->pluginData.size() >= 4)
 	{
 		auto data = m_pMixStruct->pluginData.data();
