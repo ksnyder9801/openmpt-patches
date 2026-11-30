@@ -17,6 +17,7 @@
 #include "../../soundlib/Mixer.h"
 #include "PluginMixBuffer.h"
 #include "PluginStructs.h"
+#include "PluginMidiTime.h"
 
 OPENMPT_NAMESPACE_BEGIN
 
@@ -149,12 +150,13 @@ public:
 
 	// MIDI event handling
 	virtual bool MidiSend(mpt::const_byte_span /*midiData*/) { return true; }
+	virtual bool MidiSendRealtime(mpt::const_byte_span midiData, std::optional<PluginMidiTime> /*timestamp*/) { return MidiSend(midiData); }
 	virtual void MidiCC(MIDIEvents::MidiCC /*nController*/, uint8 /*nParam*/, CHANNELINDEX /*trackChannel*/) { }
 	virtual void MidiPitchBendRaw(int32 /*pitchbend*/, CHANNELINDEX /*trackChannel*/) {}
 	virtual void MidiPitchBend(int32 /*increment*/, int8 /*pwd*/, CHANNELINDEX /*trackChannel*/) { }
 	virtual void MidiTonePortamento(int32 /*increment*/, uint8 /*newNote*/, int8 /*pwd*/, CHANNELINDEX /*trackChannel*/) { }
 	virtual void MidiVibrato(int32 /*depth*/, int8 /*pwd*/, CHANNELINDEX /*trackerChn*/) { }
-	virtual void MidiCommand(const ModInstrument &/*instr*/, uint16 /*note*/, uint16 /*vol*/, CHANNELINDEX /*trackChannel*/) { }
+	virtual void MidiCommand(const ModInstrument &/*instr*/, uint16 /*note*/, uint16 /*vol*/, CHANNELINDEX /*trackChannel*/, std::optional<PluginMidiTime> /*timestamp*/ = std::nullopt) { }
 	virtual void HardAllNotesOff() { }
 	virtual bool IsNotePlaying(uint8 /*note*/, CHANNELINDEX /*trackerChn*/) { return false; }
 	virtual void MoveChannel(CHANNELINDEX /*from*/, CHANNELINDEX /*to*/) { }
@@ -282,7 +284,7 @@ public:
 	void MidiPitchBend(int32 increment, int8 pwd, CHANNELINDEX trackerChn) override;
 	void MidiTonePortamento(int32 increment, uint8 newNote, int8 pwd, CHANNELINDEX trackerChn) override;
 	void MidiVibrato(int32 depth, int8 pwd, CHANNELINDEX trackerChn) override;
-	void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel) override;
+	void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel, std::optional<PluginMidiTime> timestamp = std::nullopt) override;
 	bool IsNotePlaying(uint8 note, CHANNELINDEX trackerChn) override;
 	void MoveChannel(CHANNELINDEX from, CHANNELINDEX to) override;
 

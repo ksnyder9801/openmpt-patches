@@ -204,6 +204,14 @@ bool LFOPlugin::MidiSend(mpt::const_byte_span midiData)
 }
 
 
+bool LFOPlugin::MidiSendRealtime(mpt::const_byte_span midiData, std::optional<PluginMidiTime> timestamp)
+{
+	if(IMixPlugin *plugin = GetOutputPlugin())
+		return plugin->MidiSendRealtime(midiData, timestamp);
+	return true;
+}
+
+
 void LFOPlugin::MidiCC(MIDIEvents::MidiCC nController, uint8 nParam, CHANNELINDEX trackChannel)
 {
 	if(IMixPlugin *plugin = GetOutputPlugin())
@@ -240,7 +248,7 @@ void LFOPlugin::MidiVibrato(int32 depth, int8 pwd, CHANNELINDEX trackChannel)
 }
 
 
-void LFOPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel)
+void LFOPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel, std::optional<PluginMidiTime> timestamp)
 {
 	if(ModCommand::IsNote(static_cast<ModCommand::NOTE>(note)) && vol > 0)
 	{
@@ -248,7 +256,7 @@ void LFOPlugin::MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol,
 	}
 	if(IMixPlugin *plugin = GetOutputPlugin())
 	{
-		plugin->MidiCommand(instr, note, vol, trackChannel);
+		plugin->MidiCommand(instr, note, vol, trackChannel, timestamp);
 	}
 }
 

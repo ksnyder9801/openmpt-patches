@@ -163,6 +163,7 @@ public:
 	void Process(float *pOutL, float *pOutR, uint32 numFrames) override;
 	using IMixPlugin::MidiSend;
 	bool MidiSend(mpt::const_byte_span midiData) override;
+	bool MidiSendRealtime(mpt::const_byte_span midiData, std::optional<PluginMidiTime> timestamp) override;
 	void HardAllNotesOff() override;
 	void NotifySongPlaying(bool playing) override;
 
@@ -189,7 +190,9 @@ protected:
 	bool InitializeIOBuffers();
 
 	// Process incoming and outgoing VST events.
-	void ProcessVSTEvents();
+	void ProcessVSTEvents(uint32 numFrames);
+	bool SendMidiEvent(mpt::const_byte_span midiData, bool realtime, std::optional<PluginMidiTime> timestamp);
+	bool m_flushingMidi = false;
 	void ReceiveVSTEvents(const Vst::VstEvents *events);
 
 	void ReportPlugException(const mpt::ustring &text) const;

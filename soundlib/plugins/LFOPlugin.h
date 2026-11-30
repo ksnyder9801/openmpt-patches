@@ -84,11 +84,12 @@ public:
 
 	// MIDI event handling (mostly passing it through to the follow-up plugin)
 	bool MidiSend(mpt::const_byte_span midiData) override;
+	bool MidiSendRealtime(mpt::const_byte_span midiData, std::optional<PluginMidiTime> timestamp = std::nullopt) override;
 	void MidiCC(MIDIEvents::MidiCC nController, uint8 nParam, CHANNELINDEX trackChannel) override;
 	void MidiPitchBend(int32 increment, int8 pwd, CHANNELINDEX trackChannel) override;
 	void MidiTonePortamento(int32 increment, uint8 newNote, int8 pwd, CHANNELINDEX trackChannel) override;
 	void MidiVibrato(int32 depth, int8 pwd, CHANNELINDEX trackChannel) override;
-	void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel) override;
+	void MidiCommand(const ModInstrument &instr, uint16 note, uint16 vol, CHANNELINDEX trackChannel, std::optional<PluginMidiTime> timestamp = std::nullopt) override;
 	void HardAllNotesOff() override;
 	bool IsNotePlaying(uint8 note, CHANNELINDEX trackerChn) override;
 
