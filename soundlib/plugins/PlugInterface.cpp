@@ -56,6 +56,10 @@ IMixPlugin::IMixPlugin(VSTPluginLib &factory, CSoundFile &sndFile, SNDMIXPLUGIN 
 	, m_SndFile(sndFile)
 	, m_pMixStruct(&mixStruct)
 {
+	// Plugin creation deliberately happens outside the audio lock. Wait for
+	// rendering (including its workers) before invalidating their delay storage.
+	CriticalSection cs;
+	m_SndFile.ResetPluginRenderState();
 	m_SndFile.m_loadedPlugins++;
 	m_MixState.pMixBuffer = mpt::align_bytes<8, MIXBUFFERSIZE * 2>(m_MixBuffer);
 	while(m_pMixStruct != &(m_SndFile.m_MixPlugins[m_nSlot]) && m_nSlot < MAX_MIXPLUGINS - 1)
@@ -71,6 +75,7 @@ IMixPlugin::~IMixPlugin()
 	CloseEditor();
 	CriticalSection cs;
 #endif // MODPLUG_TRACKER
+	m_SndFile.ResetPluginRenderState();
 	m_pMixStruct->pMixPlugin = nullptr;
 	m_SndFile.m_loadedPlugins--;
 	m_pMixStruct = nullptr;
@@ -212,6 +217,19 @@ double IMixPlugin::GetOutputLatency() const
 }
 
 
+void IMixPlugin::ProcessWithDryDelay(float *pOutL, float *pOutR, uint32 numFrames, PluginStereoDelay &delay)
+{
+	struct DryDelayScope
+	{
+		PluginStereoDelay *&target;
+		PluginStereoDelay *previous;
+		~DryDelayScope() { target = previous; }
+	} scope{m_renderDryDelay, m_renderDryDelay};
+	m_renderDryDelay = &delay;
+	Process(pOutL, pOutR, numFrames);
+}
+
+
 void IMixPlugin::ProcessMixOps(float * MPT_RESTRICT pOutL, float * MPT_RESTRICT pOutR, float * MPT_RESTRICT leftPlugOutput, float * MPT_RESTRICT rightPlugOutput, uint32 numFrames)
 {
 /*	float *leftPlugOutput;
@@ -257,6 +275,13 @@ void IMixPlugin::ProcessMixOps(float * MPT_RESTRICT pOutL, float * MPT_RESTRICT 
 
 	float * MPT_RESTRICT plugInputL = m_mixBuffer.GetInputBuffer(0);
 	float * MPT_RESTRICT plugInputR = m_mixBuffer.GetInputBuffer(1);
+	std::array<float, MIXBUFFERSIZE> dryL, dryR;
+	if(m_renderDryDelay && m_renderDryDelay->GetDelay())
+	{
+		m_renderDryDelay->Process(plugInputL, plugInputR, dryL.data(), dryR.data(), numFrames);
+		plugInputL = dryL.data();
+		plugInputR = dryR.data();
+	}
 
 	// Mix operation
 	switch(mixop)

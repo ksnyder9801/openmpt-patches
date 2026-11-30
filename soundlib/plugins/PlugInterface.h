@@ -17,6 +17,9 @@
 #include "../../soundlib/Mixer.h"
 #include "PluginMixBuffer.h"
 #include "PluginStructs.h"
+#include "PluginDelay.h"
+#include <atomic>
+#include <limits>
 
 OPENMPT_NAMESPACE_BEGIN
 
@@ -75,13 +78,17 @@ protected:
 	mixsample_t m_MixBuffer[MIXBUFFERSIZE * 2 + 2];		// Stereo interleaved input (sample mixer renders here)
 
 	float m_fGain = 1.0f;
+	PluginStereoDelay *m_renderDryDelay = nullptr;
+	// Atomic because plugins can generate MIDI from their own threads.
+	std::atomic<uint64> m_renderEventInputLatency{std::numeric_limits<uint64>::max()};
 	PLUGINDEX m_nSlot = 0;
 
 	bool m_isSongPlaying = false;
 	bool m_isResumed = false;
 
 public:
-	bool m_recordAutomation = false;
+	// Read by worker callback policy while the editor can toggle recording.
+	std::atomic<bool> m_recordAutomation{false};
 	bool m_passKeypressesToPlug = false;
 	bool m_recordMIDIOut = false;
 
@@ -143,6 +150,17 @@ public:
 	// Restore parameters from module file
 	virtual void RestoreAllParameters(int32 program);
 	virtual void Process(float *pOutL, float *pOutR, uint32 numFrames) = 0;
+	void ProcessWithDryDelay(float *pOutL, float *pOutR, uint32 numFrames, PluginStereoDelay &delay);
+	// Opt in only when ProcessOnWorker uses private instance state and queued
+	// control outputs. Shared host/UI callbacks must wait for the batch barrier.
+	// FinishWorkerProcessing runs on the audio thread after all workers stop.
+	virtual const char *WorkerFallbackReason() const { return "Plugin does not support worker processing"; }
+	virtual bool CanProcessOnWorker() const { return WorkerFallbackReason() == nullptr; }
+	virtual void ProcessOnWorker(float *pOutL, float *pOutR, uint32 frames, PluginStereoDelay &delay)
+	{
+		ProcessWithDryDelay(pOutL, pOutR, frames, delay);
+	}
+	virtual void FinishWorkerProcessing() { }
 	void ProcessMixOps(float *pOutL, float *pOutR, float *leftPlugOutput, float *rightPlugOutput, uint32 numFrames);
 	// Render silence and return the highest resulting output level
 	virtual float RenderSilence(uint32 numSamples);
@@ -156,6 +174,20 @@ public:
 	virtual void MidiVibrato(int32 /*depth*/, int8 /*pwd*/, CHANNELINDEX /*trackerChn*/) { }
 	virtual void MidiCommand(const ModInstrument &/*instr*/, uint16 /*note*/, uint16 /*vol*/, CHANNELINDEX /*trackChannel*/) { }
 	virtual void HardAllNotesOff() { }
+	virtual void ResetRenderEventTiming() { }
+	void SetRenderEventTiming(bool compensated, uint64 inputLatency = 0)
+	{
+		m_renderEventInputLatency.store(compensated ? inputLatency : std::numeric_limits<uint64>::max(), std::memory_order_relaxed);
+	}
+	bool HasRenderEventTiming() const
+	{
+		return m_renderEventInputLatency.load(std::memory_order_relaxed) != std::numeric_limits<uint64>::max();
+	}
+	uint64 GetRenderEventInputLatency() const
+	{
+		const auto latency = m_renderEventInputLatency.load(std::memory_order_relaxed);
+		return latency == std::numeric_limits<uint64>::max() ? 0 : latency;
+	}
 	virtual bool IsNotePlaying(uint8 /*note*/, CHANNELINDEX /*trackerChn*/) { return false; }
 	virtual void MoveChannel(CHANNELINDEX /*from*/, CHANNELINDEX /*to*/) { }
 

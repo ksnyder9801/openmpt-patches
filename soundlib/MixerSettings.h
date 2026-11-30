@@ -28,6 +28,9 @@ struct MixerSettings
 	uint32 gnChannels;
 	uint32 m_nPreAmp;
 	std::size_t NumInputChannels;
+	// Experimental PDC; automation and transport compensation remain incomplete.
+	bool PluginLatencyCompensation = false;
+	uint32 PluginProcessingWorkers = 0;  // 0/1: serial; 2..16: experimental workers.
 
 	int32 VolumeRampUpMicroseconds;
 	int32 VolumeRampDownMicroseconds;

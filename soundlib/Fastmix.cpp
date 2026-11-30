@@ -18,6 +18,7 @@
 
 #include "stdafx.h"
 #include "Sndfile.h"
+#include "AudioCriticalSection.h"
 #include "MixerLoops.h"
 #include "MixFuncTable.h"
 #include "plugins/PlugInterface.h"
@@ -559,8 +560,303 @@ bool CSoundFile::MixChannel(int count, ModChannel &chn, CHANNELINDEX channel, bo
 }
 
 
+PluginRoutingPlan<MAX_MIXPLUGINS> CSoundFile::GetPluginRoutingPlan() const
+{
+	using Plan = PluginRoutingPlan<MAX_MIXPLUGINS>;
+	std::array<Plan::Slot, MAX_MIXPLUGINS> slots{};
+	for(PLUGINDEX slot = 0; slot < MAX_MIXPLUGINS; slot++)
+	{
+		const auto &plugin = m_MixPlugins[slot];
+		slots[slot].active = plugin.pMixPlugin != nullptr
+			&& plugin.pMixPlugin->m_MixState.pMixBuffer != nullptr
+			&& plugin.pMixPlugin->m_mixBuffer.Ok();
+		slots[slot].masterEffect = plugin.IsMasterEffect();
+		slots[slot].output = plugin.GetOutputPlugin();
+		slots[slot].readsDestination = !plugin.IsBypassed() && plugin.GetMixMode() == PluginMixMode::MiddleSubtract;
+	}
+	return Plan::Build(slots);
+}
+
+
+PluginProcessingPlan<MAX_MIXPLUGINS> CSoundFile::GetPluginProcessingPlan() const
+{
+	using Plan = PluginProcessingPlan<MAX_MIXPLUGINS>;
+	const auto routing = GetPluginRoutingPlan();
+	std::array<Plan::Samples, MAX_MIXPLUGINS> latencies{};
+	std::array<std::size_t, MAX_MIXPLUGINS> controlOutputs{};
+	for(PLUGINDEX slot = 0; slot < MAX_MIXPLUGINS; slot++)
+	{
+		const auto &plugin = m_MixPlugins[slot];
+		// The legacy bypass path passes input through without plugin latency.
+		// Auto-suspend is a silence optimization and retains nominal latency.
+		if(routing.nodes[slot].active && !plugin.IsBypassed())
+			latencies[slot] = plugin.GetEffectiveLatency(plugin.pMixPlugin->GetLatency());
+		controlOutputs[slot] = plugin.GetOutputPlugin();
+	}
+	return Plan::Build(routing, latencies, controlOutputs);
+}
+
+
+void CSoundFile::ResetPluginRenderState()
+{
+	// The audio thread holds this recursive lock until every worker finishes.
+	// Non-audio callers must never release graph-owned buffers during a batch.
+	CriticalSection cs;
+	if(m_pluginRenderer)
+	{
+		for(auto &plugin : m_MixPlugins)
+		{
+			if(plugin.pMixPlugin)
+			{
+				plugin.pMixPlugin->SetRenderEventTiming(false);
+				plugin.pMixPlugin->ResetRenderEventTiming();
+			}
+		}
+	}
+	m_pluginRenderer.reset();
+	m_pluginRenderConfigurationRejected = false;
+}
+
+
+PluginDiagnostics<MAX_MIXPLUGINS>::Snapshot CSoundFile::GetPluginRenderDiagnostics() const
+{
+	CriticalSection cs;
+	return m_pluginDiagnostics.Get();
+}
+
+
+bool CSoundFile::ProcessPluginsCompensated(uint32 nCount, bool positionChanged)
+{
+	PluginRenderState::Configuration configuration;
+	configuration.sampleRate = m_MixerSettings.gdwMixingFreq;
+	bool hasLatency = false;
+	const auto workerCount = std::min<uint32>(m_MixerSettings.PluginProcessingWorkers, 16);
+	for(PLUGINDEX slot = 0; slot < MAX_MIXPLUGINS; slot++)
+	{
+		const auto &plugin = m_MixPlugins[slot];
+		auto &route = configuration.slots[slot];
+		route.active = plugin.pMixPlugin != nullptr
+			&& plugin.pMixPlugin->m_MixState.pMixBuffer != nullptr
+			&& plugin.pMixPlugin->m_mixBuffer.Ok();
+		route.masterEffect = plugin.IsMasterEffect();
+		route.output = plugin.GetOutputPlugin();
+		route.readsDestination = !plugin.IsBypassed() && plugin.GetMixMode() == PluginMixMode::MiddleSubtract;
+		configuration.identities[slot] = plugin.pMixPlugin;
+		if(route.active && !plugin.IsBypassed())
+		{
+			configuration.latencies[slot] = m_MixerSettings.PluginLatencyCompensation ? plugin.GetEffectiveLatency(plugin.pMixPlugin->GetLatency()) : 0;
+			hasLatency |= configuration.latencies[slot] != 0;
+		}
+	}
+	// Preserve the original accumulation order and silence handling exactly
+	// when no compensation is required.
+	if(!hasLatency && workerCount < 2)
+	{
+		ResetPluginRenderState();
+		return false;
+	}
+	if(m_pluginRenderConfigurationRejected && m_rejectedPluginRenderConfiguration == configuration)
+		return false;
+	if(!m_pluginRenderer || !m_pluginRenderer->Matches(configuration))
+	{
+		ResetPluginRenderState();
+		// Routing and reported latency can change while playing. Reconfigure
+		// only at a block boundary; steady-state rendering never allocates.
+		// If preparation fails, use the legacy renderer for this configuration.
+		auto reject = [&]()
+		{
+			m_pluginRenderer.reset();
+			m_rejectedPluginRenderConfiguration = configuration;
+			m_pluginRenderConfigurationRejected = true;
+		};
+		try
+		{
+			m_pluginRenderer = std::make_unique<PluginRenderState>(configuration);
+			m_pluginRenderConfigurationRejected = false;
+		} catch(mpt::out_of_memory error)
+		{
+			mpt::delete_out_of_memory(error);
+			reject();
+			return false;
+#if MPT_DETECTED_MFC
+		} catch(const std::bad_alloc &)
+		{
+			reject();
+			return false;
+#endif
+		} catch(const std::length_error &)
+		{
+			reject();
+			return false;
+		}
+	}
+	if(positionChanged)
+	{
+		m_pluginRenderer->Reset();
+		for(auto &plugin : m_MixPlugins)
+		{
+			if(plugin.pMixPlugin)
+				plugin.pMixPlugin->ResetRenderEventTiming();
+		}
+	}
+	m_pluginRenderer->Capture(PluginRenderState::Routing::MasterSamples, MixFloatBuffer[0], MixFloatBuffer[1], nCount);
+	for(PLUGINDEX slot = 0; slot < MAX_MIXPLUGINS; slot++)
+	{
+		if(!configuration.slots[slot].active)
+			continue;
+		const auto &buffer = m_MixPlugins[slot].pMixPlugin->m_mixBuffer;
+		m_MixPlugins[slot].pMixPlugin->SetRenderEventTiming(m_MixerSettings.PluginLatencyCompensation, m_pluginRenderer->GetProcessing().nodes[slot].inputLatency);
+		m_pluginRenderer->Capture(MAX_MIXPLUGINS + slot, buffer.GetInputBuffer(0), buffer.GetInputBuffer(1), nCount);
+	}
+	// Position notifications may call shared host services. Complete them before
+	// starting any worker, even for plugins which opt into worker processing.
+	if(positionChanged)
+		for(std::size_t slot = 0; slot < MAX_MIXPLUGINS; slot++)
+			if(configuration.slots[slot].active)
+				m_MixPlugins[slot].pMixPlugin->PositionChanged();
+#ifdef MODPLUG_TRACKER
+	if(workerCount >= 2 && (!m_pluginWorkers || m_pluginWorkers->Size() != workerCount))
+	{
+		try { m_pluginWorkers = std::make_unique<PluginWorkers>(workerCount); }
+		catch(const std::exception &) { m_pluginWorkers.reset(); }
+	}
+	if(workerCount < 2) m_pluginWorkers.reset();
+#endif
+	bool onWorker = false;
+	auto render = [&](std::size_t slot)
+	{
+		auto &plugin = m_MixPlugins[slot];
+		IMixPlugin *object = plugin.pMixPlugin;
+		float *inputL = object->m_mixBuffer.GetInputBuffer(0);
+		float *inputR = object->m_mixBuffer.GetInputBuffer(1);
+		m_pluginRenderer->RenderNode(slot, inputL, inputR, nCount,
+			[&](float *outputL, float *outputR, PluginStereoDelay &dryDelay)
+			{
+				if(plugin.IsBypassed())
+				{
+					for(uint32 frame = 0; frame < nCount; frame++)
+					{
+						outputL[frame] += inputL[frame];
+						outputR[frame] += inputR[frame];
+					}
+				} else
+				{
+					// Delayed input and output may still contain tails. Do not
+					// auto-suspend based on the current undelayed sample block.
+					object->ResetSilence();
+					if(onWorker)
+						object->ProcessOnWorker(outputL, outputR, nCount, dryDelay);
+					else
+						object->ProcessWithDryDelay(outputL, outputR, nCount, dryDelay);
+				}
+			});
+		object->m_MixState.dwFlags &= ~SNDMIXPLUGINSTATE::psfHasInput;
+	};
+	// A main-thread plugin can call host services which touch other slots.
+	// Preserve the complete slot order until every active plugin in this graph
+	// provides the worker contract; a per-batch fallback alone is insufficient.
+	bool workerGraph = workerCount >= 2;
+	auto &diagnostics = m_pluginDiagnostics.current;
+#ifdef MODPLUG_TRACKER
+	diagnostics.available = m_pluginWorkers ? m_pluginWorkers->Size() : 0;
+#endif
+	std::array<std::size_t, MAX_MIXPLUGINS + 1> batchWidths{};
+	for(const auto &node : m_pluginRenderer->GetProcessing().nodes)
+		if(node.batch) diagnostics.widestBatch = std::max(diagnostics.widestBatch, ++batchWidths[node.batch]);
+	diagnostics.fallback = workerGraph ? nullptr : "Workers disabled";
+	for(std::size_t slot = 0; slot < MAX_MIXPLUGINS; slot++)
+		if(configuration.slots[slot].active && !m_MixPlugins[slot].IsBypassed())
+		{
+			const auto reason = m_MixPlugins[slot].pMixPlugin->WorkerFallbackReason();
+			if(reason && workerGraph)
+			{
+				diagnostics.fallback = reason;
+				diagnostics.fallbackSlot = slot;
+			}
+			workerGraph &= reason == nullptr;
+		}
+	if(!workerGraph)
+	{
+		const auto start = PluginClockNanoseconds();
+		for(std::size_t slot = 0; slot < MAX_MIXPLUGINS; slot++)
+			if(configuration.slots[slot].active) render(slot);
+		diagnostics.one += PluginClockNanoseconds() - start;
+		m_pluginRenderer->Finish(MixFloatBuffer[0], MixFloatBuffer[1], nCount);
+		return true;
+	}
+#ifdef MODPLUG_TRACKER
+	diagnostics.available = m_pluginWorkers ? m_pluginWorkers->Size() : 0;
+	if(!m_pluginWorkers) diagnostics.fallback = "Worker pool unavailable";
+#endif
+	std::uint64_t usedWorkers = 0;
+	const auto &processing = m_pluginRenderer->GetProcessing();
+	if(processing.serialControlRouting) diagnostics.fallback = "Backward or self MIDI/control routing";
+	for(std::size_t batch = 1; batch <= processing.batchCount; batch++)
+	{
+		std::array<std::size_t, MAX_MIXPLUGINS> slots{};
+		const auto batchStart = PluginClockNanoseconds();
+		std::size_t count = 0;
+		bool eligible = true;
+		for(std::size_t slot = 0; slot < MAX_MIXPLUGINS; slot++)
+		{
+			if(processing.nodes[slot].batch != batch) continue;
+			slots[count++] = slot;
+			eligible &= m_MixPlugins[slot].IsBypassed() || m_MixPlugins[slot].pMixPlugin->CanProcessOnWorker();
+		}
+		diagnostics.widestBatch = std::max(diagnostics.widestBatch, count);
+		auto recordBatch = [&]() {
+			const auto elapsed = PluginClockNanoseconds() - batchStart;
+			if(elapsed > diagnostics.slowestBatch)
+			{
+				diagnostics.slowestBatch = elapsed;
+				diagnostics.slowestSlots.reset();
+				for(std::size_t i = 0; i < count; i++) diagnostics.slowestSlots.set(slots[i]);
+			}
+		};
+#ifdef MODPLUG_TRACKER
+		if(eligible && count > 1 && m_pluginWorkers)
+		{
+			onWorker = true;
+			std::exception_ptr error;
+			try { m_pluginWorkers->Run(slots.data(), count, render); }
+			catch(...) { error = std::current_exception(); }
+			onWorker = false;
+			const auto &statistics = m_pluginWorkers->GetStatistics();
+			diagnostics.one += statistics.one; diagnostics.many += statistics.many;
+			diagnostics.waiting += statistics.waiting;
+			diagnostics.concurrency = std::max(diagnostics.concurrency, statistics.peak);
+			usedWorkers |= statistics.used;
+			for(std::size_t index = 0; index < count; index++)
+				m_MixPlugins[slots[index]].pMixPlugin->FinishWorkerProcessing();
+			recordBatch();
+			if(error) std::rethrow_exception(error);
+			continue;
+		}
+#else
+		MPT_UNREFERENCED_PARAMETER(eligible);
+#endif
+		const auto serialStart = PluginClockNanoseconds();
+		for(std::size_t index = 0; index < count; index++) render(slots[index]);
+		diagnostics.one += PluginClockNanoseconds() - serialStart;
+		recordBatch();
+	}
+	for(; usedWorkers; usedWorkers >>= 1) diagnostics.used += usedWorkers & 1;
+	m_pluginRenderer->Finish(MixFloatBuffer[0], MixFloatBuffer[1], nCount);
+	return true;
+}
+
+
 void CSoundFile::ProcessPlugins(uint32 nCount)
 {
+	m_pluginDiagnostics.current = {};
+	m_pluginDiagnostics.current.requested = m_MixerSettings.PluginProcessingWorkers;
+	m_pluginDiagnostics.current.budget = static_cast<std::uint64_t>(nCount) * 1000000000 / m_MixerSettings.gdwMixingFreq;
+	struct Measurement
+	{
+		PluginDiagnostics<MAX_MIXPLUGINS> &diagnostics;
+		std::uint64_t start = PluginClockNanoseconds();
+		~Measurement() { diagnostics.current.render = PluginClockNanoseconds() - start; diagnostics.Commit(); }
+	} measurement{m_pluginDiagnostics};
 	// If any sample channels are active or any plugin has some input, possibly suspended master plugins need to be woken up.
 	bool masterHasInput = (m_nMixStat > 0);
 
@@ -631,7 +927,21 @@ void CSoundFile::ProcessPlugins(uint32 nCount)
 	float *pMixR = MixFloatBuffer[1];
 
 	const bool positionChanged = HasPositionChanged();
+	if((m_MixerSettings.PluginLatencyCompensation || m_MixerSettings.PluginProcessingWorkers >= 2) && ProcessPluginsCompensated(nCount, positionChanged))
+	{
+#ifdef MPT_INTMIXER
+		FloatToStereoMix(MixFloatBuffer[0], MixFloatBuffer[1], MixSoundBuffer, nCount, FloatToInt);
+#else
+		InterleaveStereo(MixFloatBuffer[0], MixFloatBuffer[1], MixSoundBuffer, nCount);
+#endif
+		return;
+	}
+	if(!m_MixerSettings.PluginLatencyCompensation)
+		ResetPluginRenderState();
 
+	m_pluginDiagnostics.current.fallback = m_MixerSettings.PluginProcessingWorkers >= 2
+		? "Explicit renderer unavailable" : "Workers disabled";
+	const auto serialStart = PluginClockNanoseconds();
 	// Process Plugins
 	for(PLUGINDEX plug = 0; plug < MAX_MIXPLUGINS; plug++)
 	{
@@ -779,6 +1089,7 @@ void CSoundFile::ProcessPlugins(uint32 nCount)
 			state.dwFlags &= ~SNDMIXPLUGINSTATE::psfHasInput;
 		}
 	}
+	m_pluginDiagnostics.current.one += PluginClockNanoseconds() - serialStart;
 #ifdef MPT_INTMIXER
 	FloatToStereoMix(pMixL, pMixR, MixSoundBuffer, nCount, FloatToInt);
 #else

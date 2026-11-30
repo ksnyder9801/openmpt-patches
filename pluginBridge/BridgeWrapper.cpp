@@ -268,6 +268,8 @@ AEffect *BridgeWrapper::Create(const VSTPluginLib &plugin, bool forceLegacy)
 				BridgeWrapper *instance = FromIntPtr<BridgeWrapper>(vstPlug->Dispatch(effVendorSpecific, kVendorOpenMPT, kGetWrapperPointer, nullptr, 0.0f));
 				if(wantedGeneration == instance->m_Generation)
 				{
+					// Sharing can be enabled after the first instance was loaded.
+					instance->m_sharedInstance.store(true);
 					sharedInstance = instance;
 					break;
 				}
@@ -280,6 +282,8 @@ AEffect *BridgeWrapper::Create(const VSTPluginLib &plugin, bool forceLegacy)
 	{
 		if(wrapper != nullptr && wrapper->Init(plugin.dllPath, wantedGeneration, sharedInstance) && wrapper->m_queueMem.Good())
 		{
+			// Reserve the shared-process policy even for its first instance.
+			wrapper->m_sharedInstance.store(plugin.shareBridgeInstance);
 			return &wrapper->m_sharedMem->effect;
 		}
 		delete wrapper;
@@ -306,6 +310,24 @@ BridgeWrapper::~BridgeWrapper()
 {
 	if(m_instanceCount == 1)
 		DestroyWindow(m_communicationWindow);
+}
+
+
+const char *BridgeWrapper::WorkerFallbackReason(const AEffect &effect)
+{
+	const auto *wrapper = static_cast<const BridgeWrapper *>(effect.object);
+	if(!wrapper) return "Bridge unavailable";
+	if(wrapper->m_Generation != Generation::Modern) return "Legacy bridge";
+	if(wrapper->m_sharedInstance.load()) return "Shared bridge process";
+	if(wrapper->m_audioFailed.load()) return "Bridge audio failed";
+	return nullptr;
+}
+
+
+bool BridgeWrapper::AudioFailed(const AEffect &effect)
+{
+	const auto *wrapper = static_cast<const BridgeWrapper *>(effect.object);
+	return !wrapper || wrapper->m_audioFailed.load();
 }
 
 
@@ -471,7 +493,10 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 	auto &messages = m_sharedMem->ipcMessages;
 	const auto msgID = CopyToSharedMemory(sendMsg, messages);
 	if(msgID < 0)
+	{
+		if(inAudioThread) m_audioFailed.store(true);
 		return false;
+	}
 	BridgeMessage &sharedMsg = messages[msgID];
 
 	if(!inAudioThread)
@@ -498,6 +523,7 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 		{
 			// Message got answered
 			sharedMsg.CopyTo(sendMsg);
+			if(sendMsg.header.type == MsgHeader::exceptionMsg) m_audioFailed.store(true);
 			break;
 		} else if(result == WAIT_OBJECT_0 + 1)
 		{
@@ -506,6 +532,7 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 		}
 	} while(result != WAIT_OBJECT_0 + 2 && result != WAIT_FAILED);
 
+	if(result != WAIT_OBJECT_0) m_audioFailed.store(true);
 	return (result == WAIT_OBJECT_0);
 }
 
@@ -523,6 +550,7 @@ void BridgeWrapper::ParseNextMessage(int msgID)
 	case MsgHeader::errorMsg:
 		// TODO Showing a message box here will deadlock as the main thread can be in a waiting state
 		//throw BridgeErrorException(msg.error.str);
+		if(m_isAudioThread) m_audioFailed.store(true);
 		break;
 	}
 }
@@ -582,8 +610,14 @@ void BridgeWrapper::DispatchToHost(DispatchMsg &msg)
 		break;
 
 	case audioMasterUpdateDisplay:
-		m_cachedProgNames.clear();
-		m_cachedParamInfo.clear();
+		// Metadata caches belong to the GUI, not to the callback-pumping worker.
+		if(!theApp.InGuiThread())
+			m_invalidateCaches.store(true);
+		else
+		{
+			m_cachedProgNames.clear();
+			m_cachedParamInfo.clear();
+		}
 		break;
 
 	case audioMasterOpenFileSelector:
@@ -657,6 +691,11 @@ intptr_t VSTCALLBACK BridgeWrapper::DispatchToPlugin(AEffect *effect, VstOpcodeT
 
 intptr_t BridgeWrapper::DispatchToPlugin(VstOpcodeToPlugin opcode, int32 index, intptr_t value, void *ptr, float opt)
 {
+	if(theApp.InGuiThread() && m_invalidateCaches.exchange(false))
+	{
+		m_cachedProgNames.clear();
+		m_cachedParamInfo.clear();
+	}
 	std::vector<char> dispatchData(sizeof(DispatchMsg), 0);
 	int64 ptrOut = 0;
 	bool copyPtrBack = false, ptrIsSize = true;
@@ -734,7 +773,7 @@ intptr_t BridgeWrapper::DispatchToPlugin(VstOpcodeToPlugin opcode, int32 index, 
 	case effGetChunk:
 		// void** in [ptr] for chunk data address
 		{
-			static uint32 chunkId = 0;
+			static std::atomic<uint32> chunkId{0};
 			const std::wstring mapName = L"Local\\openmpt-" + mpt::wfmt::val(GetCurrentProcessId()) + L"-chunkdata-" + mpt::wfmt::val(chunkId++);
 			ptrOut = (mapName.length() + 1) * sizeof(wchar_t);
 			PushToVector(dispatchData, *mapName.c_str(), static_cast<size_t>(ptrOut));
@@ -758,7 +797,7 @@ intptr_t BridgeWrapper::DispatchToPlugin(VstOpcodeToPlugin opcode, int32 index, 
 			if(m_eventMem.Size() < events.size())
 			{
 				// Resize memory
-				static uint32 chunkId = 0;
+				static std::atomic<uint32> chunkId{0};
 				const std::wstring mapName = L"Local\\openmpt-" + mpt::wfmt::val(GetCurrentProcessId()) + L"-events-" + mpt::wfmt::val(chunkId++);
 				ptrOut = (mapName.length() + 1) * sizeof(wchar_t);
 				PushToVector(dispatchData, *mapName.c_str(), static_cast<size_t>(ptrOut));
@@ -1088,7 +1127,7 @@ BridgeWrapper::AuxMem *BridgeWrapper::GetAuxMemory(uint32 size)
 	}
 	// Create new memory with appropriate size
 	static_assert(sizeof(DispatchMsg) + sizeof(auxMem.name) <= sizeof(BridgeMessage), "Check message sizes, this will crash!");
-	static unsigned int auxMemCount = 0;
+	static std::atomic<unsigned int> auxMemCount{0};
 	mpt::String::WriteAutoBuf(auxMem.name) = MPT_WFORMAT("Local\\openmpt-{}-auxmem-{}")(GetCurrentProcessId(), auxMemCount++);
 	if(auxMem.memory.Create(auxMem.name, size))
 	{
@@ -1257,7 +1296,7 @@ void BridgeWrapper::BuildProcessBuffer(ProcessMsg::ProcessType type, int32 numIn
 	memset(ptr, 0, numOutputs * sampleFrames * sizeof(buf_t));
 
 	// In case we called Process() from the GUI thread (panic button or song stop => CSoundFile::SuspendPlugins)
-	m_isAudioThread = true;
+	const AudioThreadScope audioThread;
 
 	m_sigProcessAudio.Send();
 	const HANDLE objects[] = {m_sigProcessAudio.confirm, m_sigToHostAudio.send, m_otherProcess};
@@ -1272,7 +1311,12 @@ void BridgeWrapper::BuildProcessBuffer(ProcessMsg::ProcessType type, int32 numIn
 		}
 	} while(result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 2 && result != WAIT_FAILED);
 
-	m_isAudioThread = false;
+	if(result != WAIT_OBJECT_0 || m_audioFailed.load())
+	{
+		// A dead bridge must not publish stale or partially rendered audio.
+		m_audioFailed.store(true);
+		memset(ptr, 0, numOutputs * sampleFrames * sizeof(buf_t));
+	}
 
 	for(int32 i = 0; i < numOutputs; i++)
 	{

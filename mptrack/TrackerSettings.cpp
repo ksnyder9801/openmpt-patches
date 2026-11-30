@@ -235,6 +235,8 @@ TrackerSettings::TrackerSettings(SettingsContainer &conf)
 	, MixerVolumeRampUpMicroseconds(conf, UL_("Sound Settings"), UL_("VolumeRampUpMicroseconds"), MixerSettings().GetVolumeRampUpMicroseconds())
 	, MixerVolumeRampDownMicroseconds(conf, UL_("Sound Settings"), UL_("VolumeRampDownMicroseconds"), MixerSettings().GetVolumeRampDownMicroseconds())
 	, MixerNumInputChannels(conf, UL_("Sound Settings"), UL_("NumInputChannels"), static_cast<uint32>(MixerSettings().NumInputChannels))
+	, PluginLatencyCompensation(conf, UL_("Sound Settings"), UL_("PluginLatencyCompensation"), false)
+	, PluginProcessingWorkers(conf, UL_("Sound Settings"), UL_("PluginProcessingWorkers"), 0)
 	, ResamplerMode(conf, UL_("Sound Settings"), UL_("SrcMode"), CResamplerSettings().SrcMode)
 	, ResamplerSubMode(conf, UL_("Sound Settings"), UL_("XMMSModplugResamplerWFIRType"), CResamplerSettings().gbWFIRType)
 	, ResamplerCutoffPercent(conf, UL_("Sound Settings"), UL_("ResamplerWFIRCutoff"), mpt::saturate_round<int32>(CResamplerSettings().gdWFIRCutoff * 100.0))
@@ -1237,6 +1239,8 @@ MixerSettings TrackerSettings::GetMixerSettings() const
 	settings.VolumeRampUpMicroseconds = MixerVolumeRampUpMicroseconds;
 	settings.VolumeRampDownMicroseconds = MixerVolumeRampDownMicroseconds;
 	settings.NumInputChannels = MixerNumInputChannels;
+	settings.PluginLatencyCompensation = PluginLatencyCompensation;
+	settings.PluginProcessingWorkers = PluginProcessingWorkers;
 	return settings;
 }
 
@@ -1252,6 +1256,8 @@ void TrackerSettings::SetMixerSettings(const MixerSettings &settings)
 	MixerVolumeRampUpMicroseconds = settings.VolumeRampUpMicroseconds;
 	MixerVolumeRampDownMicroseconds = settings.VolumeRampDownMicroseconds;
 	MixerNumInputChannels = static_cast<uint32>(settings.NumInputChannels);
+	PluginLatencyCompensation = settings.PluginLatencyCompensation;
+	PluginProcessingWorkers = settings.PluginProcessingWorkers;
 }
 
 

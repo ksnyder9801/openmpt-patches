@@ -2127,7 +2127,8 @@ uint32 CSoundFile::SaveMixPlugins(std::ostream *file, bool updatePlugData)
 
 			const uint32 extraDataSize =
 				4 + sizeof(IEEE754binary32LE) + // 4 for ID and size of dryRatio
-				4 + sizeof(int32);              // Default Program
+				4 + sizeof(int32) +             // Default Program
+				(plugin.latencyOffset != 0 ? 8 + sizeof(int32) : 0); // Sized PDC offset
 			// For each extra entity, add 4 for ID, plus 4 for size of entity, plus size of entity
 
 			chunkSize += extraDataSize + 4; // +4 is for size field itself
@@ -2167,6 +2168,13 @@ uint32 CSoundFile::SaveMixPlugins(std::ostream *file, bool updatePlugData)
 				// PROG chunk does not include a size, so better make sure we always write 4 bytes here.
 				static_assert(sizeof(m_MixPlugins[i].defaultProgram) == sizeof(int32));
 				mpt::IO::WriteIntLE<int32>(f, m_MixPlugins[i].defaultProgram);
+
+				if(plugin.latencyOffset != 0)
+				{
+					mpt::IO::WriteRaw(f, "PDCO", 4);
+					mpt::IO::WriteIntLE<uint32>(f, sizeof(int32));
+					mpt::IO::WriteIntLE<int32>(f, plugin.latencyOffset);
+				}
 
 				// Please, if you add any more chunks here, don't repeat history (see above) and *do* add a size field for your chunk, mmmkay?
 			}
@@ -2258,6 +2266,7 @@ std::pair<bool, bool> CSoundFile::LoadMixPlugins(FileReader &file, bool ignoreCh
 void CSoundFile::ReadMixPluginChunk(FileReader &file, SNDMIXPLUGIN &plugin)
 {
 	// MPT's standard plugin data. Size not specified in file.. grrr..
+	plugin.latencyOffset = 0;
 	file.ReadStruct(plugin.Info);
 	mpt::String::SetNullTerminator(plugin.Info.szName.buf);
 	mpt::String::SetNullTerminator(plugin.Info.szLibraryName.buf);
@@ -2292,6 +2301,9 @@ void CSoundFile::ReadMixPluginChunk(FileReader &file, SNDMIXPLUGIN &plugin)
 			} else if(!memcmp(code, "PROG", 4))
 			{
 				plugin.defaultProgram = dataChunk.ReadUint32LE();
+			} else if(!memcmp(code, "PDCO", 4) && dataChunk.CanRead(4))
+			{
+				plugin.latencyOffset = dataChunk.ReadInt32LE();
 			} else if(!memcmp(code, "MCRO", 4))
 			{
 				// Read plugin-specific macros

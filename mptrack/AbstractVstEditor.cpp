@@ -25,6 +25,7 @@
 #include "../common/FileReader.h"
 #include "../common/mptStringBuffer.h"
 #include "../soundlib/Sndfile.h"
+#include "../soundlib/AudioCriticalSection.h"
 #include "../soundlib/mod_specifications.h"
 #include "../soundlib/plugins/PlugInterface.h"
 #include "../soundlib/plugins/PluginManager.h"
@@ -65,7 +66,70 @@ CAbstractVstEditor::WindowSizeAdjuster::~WindowSizeAdjuster()
 
 UINT CAbstractVstEditor::m_clipboardFormat = RegisterClipboardFormat(_T("VST Preset Data"));
 
+// Kept with the editor so closing the plugin/document cannot leave a dangling
+// sound-file reference. One modeless text window per editor; no audio-thread UI.
+class CPluginDiagnosticsDialog : public DialogBase
+{
+	CSoundFile &m_soundFile;
+	CString m_lastText;
+	void Refresh()
+	{
+		const auto snapshot = m_soundFile.GetPluginRenderDiagnostics();
+		CString text;
+		if(!snapshot.blocks)
+		{
+			text = _T("No plugin rendering measured yet. Start playback.\r\n");
+		} else
+		{
+			text.Format(_T("Plugin render: %.3f ms average / %.3f ms recent peak\r\n")
+				_T("Block budget: %.3f ms average (%.1f%% used)\r\n")
+				_T("Timing window: last %u blocks; includes host processing overhead\r\n\r\n")
+				_T("Latest block: %.3f ms render / %.3f ms budget\r\n")
+				_T("Workers: %u requested / %u available / %u used\r\n")
+				_T("Peak concurrent workers: %u / widest scheduled batch: %u\r\n"),
+				snapshot.average / 1e6, snapshot.peak / 1e6, snapshot.averageBudget / 1e6,
+				snapshot.averageBudget ? 100.0 * snapshot.average / snapshot.averageBudget : 0.0,
+				static_cast<unsigned>(snapshot.blocks), snapshot.render / 1e6, snapshot.budget / 1e6,
+				static_cast<unsigned>(snapshot.requested), static_cast<unsigned>(snapshot.available),
+				static_cast<unsigned>(snapshot.used), static_cast<unsigned>(snapshot.concurrency), static_cast<unsigned>(snapshot.widestBatch));
+			const double occupied = static_cast<double>(snapshot.one + snapshot.many);
+			text.AppendFormat(_T("Processing activity: %.1f%% single / %.1f%% overlapping\r\n")
+				_T("Worker dispatch gaps: %.3f ms\r\n"),
+				occupied ? 100.0 * snapshot.one / occupied : 0.0,
+				occupied ? 100.0 * snapshot.many / occupied : 0.0, snapshot.waiting / 1e6);
+			text += _T("Slowest batch: ");
+			if(snapshot.slowestSlots.none()) text += _T("N/A (serial renderer)");
+			else
+			{
+				bool first = true;
+				for(std::size_t slot = 0; slot < MAX_MIXPLUGINS; slot++)
+					if(snapshot.slowestSlots.test(slot)) { text.AppendFormat(first ? _T("FX %u") : _T(", %u"), static_cast<unsigned>(slot + 1)); first = false; }
+				text.AppendFormat(_T(" (%.3f ms)"), snapshot.slowestBatch / 1e6);
+			}
+			text += _T("\r\nSerial fallback: ");
+			if(snapshot.fallbackSlot < MAX_MIXPLUGINS) text.AppendFormat(_T("FX %u: "), static_cast<unsigned>(snapshot.fallbackSlot + 1));
+			text += snapshot.fallback ? mpt::ToCString(mpt::Charset::ASCII, snapshot.fallback) : CString(_T("none"));
+			text += _T("\r\n\r\nValues show the last rendered block when playback stops.");
+		}
+		if(text != m_lastText) { SetDlgItemText(IDC_PLUGIN_DIAGNOSTICS, text); m_lastText = text; }
+	}
+	BOOL OnInitDialog() override { DialogBase::OnInitDialog(); m_lastText.Empty(); Refresh(); SetTimer(1, 250, nullptr); return TRUE; }
+	void OnCancel() override { DestroyWindow(); }
+	void OnOK() override { DestroyWindow(); }
+	afx_msg void OnTimer(UINT_PTR) { Refresh(); }
+	DECLARE_MESSAGE_MAP()
+public:
+	explicit CPluginDiagnosticsDialog(CSoundFile &soundFile) : m_soundFile(soundFile) {}
+	~CPluginDiagnosticsDialog() { if(m_hWnd) DestroyWindow(); }
+};
+BEGIN_MESSAGE_MAP(CPluginDiagnosticsDialog, DialogBase)
+	ON_WM_TIMER()
+END_MESSAGE_MAP()
+
+
 BEGIN_MESSAGE_MAP(CAbstractVstEditor, ResizableDialog)
+	ON_COMMAND(ID_PLUGIN_DIAGNOSTICS, &CAbstractVstEditor::OnProcessingDiagnostics)
+	ON_COMMAND(ID_PLUGIN_LATENCY_OFFSET, &CAbstractVstEditor::OnLatencyOffset)
 	ON_WM_CLOSE()
 	ON_WM_INITMENU()
 	ON_WM_MENUSELECT()
@@ -107,6 +171,7 @@ CAbstractVstEditor::CAbstractVstEditor(IMixPlugin &plugin)
 
 CAbstractVstEditor::~CAbstractVstEditor()
 {
+	m_diagnosticsDialog.reset();
 	m_VstPlugin.m_pEditor = nullptr;
 }
 
@@ -331,6 +396,7 @@ void CAbstractVstEditor::SetupMenu(bool force)
 	UpdateMacroMenu();
 	UpdateOptionsMenu();
 	UpdatePresetField();
+	UpdateProcessingMenu();
 }
 
 
@@ -338,7 +404,7 @@ void CAbstractVstEditor::UpdatePresetField()
 {
 	if(m_VstPlugin.GetNumPrograms() > 0)
 	{
-		if(m_Menu.GetMenuItemCount() < 5)
+		if(m_Menu.GetMenuState(ID_VSTPRESETNAME, MF_BYCOMMAND) == static_cast<UINT>(-1))
 		{
 			m_Menu.AppendMenu(MF_BYPOSITION, ID_VSTPRESETBACKWARDJUMP, _T("<<"));
 			m_Menu.AppendMenu(MF_BYPOSITION, ID_PREVIOUSVSTPRESET, _T("<"));
@@ -349,7 +415,7 @@ void CAbstractVstEditor::UpdatePresetField()
 
 		CString programName = m_VstPlugin.GetFormattedProgramName(m_VstPlugin.GetCurrentProgram());
 		programName.Replace(_T("&"), _T("&&"));
-		m_Menu.ModifyMenu(8, MF_BYPOSITION, ID_VSTPRESETNAME, programName);
+		m_Menu.ModifyMenu(ID_VSTPRESETNAME, MF_BYCOMMAND, ID_VSTPRESETNAME, programName);
 	}
 
 	DrawMenuBar();
@@ -907,6 +973,114 @@ void CAbstractVstEditor::OnToggleEditor(UINT nID)
 	{
 		pModDoc->TogglePluginEditor(nID - ID_PLUGSELECT);
 	}
+}
+
+
+void CAbstractVstEditor::UpdateProcessingMenu()
+{
+	if(!m_ProcessingMenu.m_hMenu)
+	{
+		m_ProcessingMenu.CreatePopupMenu();
+		m_Menu.GetSubMenu(2)->AppendMenu(MF_POPUP, reinterpret_cast<UINT_PTR>(m_ProcessingMenu.m_hMenu), _T("P&rocessing"));
+	}
+	while(m_ProcessingMenu.GetMenuItemCount()) m_ProcessingMenu.DeleteMenu(0, MF_BYPOSITION);
+	uint64 reported = 0, path = 0;
+	uint32 rate = 0;
+	{
+		CriticalSection cs;
+		const auto &soundFile = m_VstPlugin.GetSoundFile();
+		reported = m_VstPlugin.GetLatency();
+		path = soundFile.GetPluginProcessingPlan().nodes[m_VstPlugin.m_nSlot].outputLatency;
+		rate = soundFile.GetSampleRate();
+	}
+	CString label;
+	label.Format(_T("Reported latency: %llu samples (%.3f ms)"), static_cast<unsigned long long>(reported), rate ? 1000.0 * reported / rate : 0.0);
+	m_ProcessingMenu.AppendMenu(MF_STRING | MF_GRAYED, ID_PLUGIN_REPORTED_LATENCY, label);
+	label.Format(_T("Planned cumulative output latency: %llu samples (%.3f ms)"), static_cast<unsigned long long>(path), rate ? 1000.0 * path / rate : 0.0);
+	m_ProcessingMenu.AppendMenu(MF_STRING | MF_GRAYED, ID_PLUGIN_PATH_LATENCY, label);
+	m_ProcessingMenu.AppendMenu(MF_SEPARATOR);
+	m_ProcessingMenu.AppendMenu(MF_STRING, ID_PLUGIN_LATENCY_OFFSET, _T("PDC sample &offset..."));
+	m_ProcessingMenu.AppendMenu(MF_STRING, ID_PLUGIN_DIAGNOSTICS, _T("Audio processing &diagnostics..."));
+	DrawMenuBar();
+}
+
+
+// Reuse the existing one-spinner input dialog, with a live read-only summary.
+class CPluginLatencyOffsetDialog : public CInputDlg
+{
+	uint32 m_reported, m_rate;
+	bool m_ready = false;
+	static CString Summary(uint32 reported, uint32 rate, int32 offset)
+	{
+		CString text;
+		text.Format(_T("Offset in samples (+ adds compensation, - reduces it).\r\nReported: %u samples\r\nOffset: %+d samples (%+.3f ms)\r\nEffective: %llu samples\r\nApplied only when PDC is enabled."),
+			reported, offset, rate ? static_cast<double>(offset) * 1000 / rate : 0.0,
+			static_cast<unsigned long long>(PluginEffectiveLatency(reported, offset)));
+		return text;
+	}
+	BOOL OnInitDialog() override
+	{
+		CInputDlg::OnInitDialog();
+		SetWindowText(_T("Plugin PDC offset"));
+		CString value; value.Format(_T("%d"), resultAsInt);
+		SetDlgItemText(IDC_EDIT1, value);
+		m_ready = true;
+		return TRUE;
+	}
+	void OnOK() override
+	{
+		BOOL valid = FALSE;
+		const auto value = static_cast<int32>(GetDlgItemInt(IDC_EDIT1, &valid, TRUE));
+		if(!valid) { MessageBeep(MB_ICONWARNING); m_edit.SetFocus(); return; }
+		CInputDlg::OnOK();
+		// The shared dialog reads unsigned integers; retain our signed value.
+		resultAsInt = value;
+	}
+	BOOL OnCommand(WPARAM wParam, LPARAM lParam) override
+	{
+		if(m_ready && LOWORD(wParam) == IDC_EDIT1 && HIWORD(wParam) == EN_CHANGE)
+		{
+			BOOL valid = FALSE;
+			const auto offset = static_cast<int32>(GetDlgItemInt(IDC_EDIT1, &valid, TRUE));
+			if(valid) SetDlgItemText(IDC_PROMPT, Summary(m_reported, m_rate, offset));
+		}
+		return CInputDlg::OnCommand(wParam, lParam);
+	}
+public:
+	CPluginLatencyOffsetDialog(CWnd *parent, uint32 reported, uint32 rate, int32 offset)
+		: CInputDlg(parent, Summary(reported, rate, offset), int32_min, int32_max, offset)
+		, m_reported(reported), m_rate(rate) { }
+};
+
+void CAbstractVstEditor::OnLatencyOffset()
+{
+	auto &soundFile = m_VstPlugin.GetSoundFile();
+	uint32 reported, rate;
+	int32 offset;
+	{
+		CriticalSection cs;
+		reported = m_VstPlugin.GetLatency();
+		rate = soundFile.GetSampleRate();
+		offset = soundFile.m_MixPlugins[m_VstPlugin.m_nSlot].latencyOffset;
+	}
+	CPluginLatencyOffsetDialog dialog(this, reported, rate, offset);
+	if(dialog.DoModal() != IDOK || dialog.resultAsInt == offset) return;
+	{
+		CriticalSection cs;
+		soundFile.m_MixPlugins[m_VstPlugin.m_nSlot].latencyOffset = dialog.resultAsInt;
+		soundFile.ResetPluginRenderState();
+	}
+	m_VstPlugin.SetModified();
+	UpdateProcessingMenu();
+}
+
+
+void CAbstractVstEditor::OnProcessingDiagnostics()
+{
+	if(!m_diagnosticsDialog) m_diagnosticsDialog = std::make_unique<CPluginDiagnosticsDialog>(m_VstPlugin.GetSoundFile());
+	if(!m_diagnosticsDialog->m_hWnd && !m_diagnosticsDialog->Create(IDD_PLUGIN_DIAGNOSTICS, this)) return;
+	m_diagnosticsDialog->ShowWindow(SW_SHOW);
+	m_diagnosticsDialog->SetForegroundWindow();
 }
 
 

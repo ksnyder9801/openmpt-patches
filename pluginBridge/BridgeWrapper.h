@@ -173,6 +173,9 @@ protected:
 #endif // MPT_WITH_WINDOWS10
 
 	Generation m_Generation = Generation::Modern;
+	std::atomic<bool> m_sharedInstance{false};
+	std::atomic<bool> m_audioFailed{false};
+	std::atomic<bool> m_invalidateCaches{false};
 
 public:
 
@@ -205,6 +208,20 @@ public:
 	static uint64 GetFileVersion(const WCHAR *exePath);
 
 	static Vst::AEffect *Create(const VSTPluginLib &plugin, bool forceLegacy);
+	static const char *WorkerFallbackReason(const Vst::AEffect &effect);
+	static bool AudioFailed(const Vst::AEffect &effect);
+
+	// Cover MIDI dispatch and buffer maintenance as well as the DSP call. A
+	// worker must never synchronously send a window message to the bridge GUI.
+	class AudioThreadScope
+	{
+		const bool m_previous;
+	public:
+		explicit AudioThreadScope(bool enabled = true) : m_previous(m_isAudioThread) { m_isAudioThread = m_previous || enabled; }
+		~AudioThreadScope() { m_isAudioThread = m_previous; }
+		AudioThreadScope(const AudioThreadScope &) = delete;
+		AudioThreadScope &operator=(const AudioThreadScope &) = delete;
+	};
 
 protected:
 	BridgeWrapper();

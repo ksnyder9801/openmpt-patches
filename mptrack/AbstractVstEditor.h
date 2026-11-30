@@ -20,6 +20,7 @@
 OPENMPT_NAMESPACE_BEGIN
 
 class IMixPlugin;
+class CPluginDiagnosticsDialog;
 struct UpdateHint;
 
 class CAbstractVstEditor : public ResizableDialog, public IMidiInputCallback
@@ -32,6 +33,8 @@ protected:
 	CMenu m_OutputMenu;
 	CMenu m_MacroMenu;
 	CMenu m_OptionsMenu;
+	CMenu m_ProcessingMenu;
+	std::unique_ptr<CPluginDiagnosticsDialog> m_diagnosticsDialog;
 	static UINT m_clipboardFormat;
 	int32 m_currentPresetMenu = 0;
 	int32 m_clientHeight;
@@ -119,6 +122,9 @@ protected:
 	void UpdateOutputMenu();
 	void UpdateMacroMenu();
 	void UpdateOptionsMenu();
+	void UpdateProcessingMenu();
+	afx_msg void OnProcessingDiagnostics();
+	afx_msg void OnLatencyOffset();
 	INSTRUMENTINDEX GetBestInstrumentCandidate() const;
 	bool CheckInstrument(INSTRUMENTINDEX ins) const;
 	bool ValidateCurrentInstrument();
