@@ -901,6 +901,7 @@ HRESULT CNoteMapWnd::get_accName(VARIANT varChild, BSTR *pszName)
 #define MAX_ATTACK_VALUE	(MAX_ATTACK_LENGTH - 1)  // 16 bit unsigned max
 
 BEGIN_MESSAGE_MAP(CCtrlInstruments, CModControlDlg)
+	ON_NOTIFY(BCN_DROPDOWN, IDC_INSVIEWPLG, &CCtrlInstruments::OnPluginEditorDropdown)
 	//{{AFX_MSG_MAP(CCtrlInstruments)
 	ON_WM_VSCROLL()
 	ON_WM_HSCROLL()
@@ -1033,6 +1034,9 @@ void CCtrlInstruments::OnEditFocus()
 BOOL CCtrlInstruments::OnInitDialog()
 {
 	CModControlDlg::OnInitDialog();
+#if MPT_WINNT_AT_LEAST(MPT_WIN_VISTA)
+	GetDlgItem(IDC_INSVIEWPLG)->ModifyStyle(BS_TYPEMASK, BS_SPLITBUTTON);
+#endif
 	m_initialized = false;
 	SetRedraw(FALSE);
 
@@ -2027,7 +2031,9 @@ CString CCtrlInstruments::GetToolTipText(UINT uId, HWND) const
 			break;
 
 		case IDC_INSVIEWPLG:	// Open Editor
-			if(!isEnabled)
+			if(isEnabled)
+				s = _T("Toggle Editor (Shift: close others; Ctrl: chain; arrow: menu)");
+			else
 				s = _T("No Plugin Loaded");
 			break;
 
@@ -2980,8 +2986,16 @@ void CCtrlInstruments::TogglePluginEditor()
 {
 	if(m_nInstrument)
 	{
-		m_modDoc.TogglePluginEditor(m_CbnMixPlug.GetSelection().value_or(PLUGINDEX_INVALID), CInputHandler::ShiftPressed());
+		m_modDoc.TogglePluginEditor(m_CbnMixPlug.GetSelection().value_or(PLUGINDEX_INVALID), CInputHandler::ShiftPressed(), CInputHandler::CtrlPressed());
 	}
+}
+
+
+void CCtrlInstruments::OnPluginEditorDropdown(NMHDR *, LRESULT *result)
+{
+	if(m_nInstrument)
+		m_modDoc.ShowPluginEditorChainMenu(m_CbnMixPlug.GetSelection().value_or(PLUGINDEX_INVALID), *this, *GetDlgItem(IDC_INSVIEWPLG));
+	*result = 0;
 }
 
 

@@ -307,7 +307,8 @@ public:
 	void UpdateAllViews(UpdateHint hint);
 	void GetEditPosition(ROWINDEX &row, PATTERNINDEX &pat, ORDERINDEX &ord);
 	LRESULT OnCustomKeyMsg(WPARAM, LPARAM);
-	void TogglePluginEditor(UINT m_nCurrentPlugin, bool onlyThisEditor = false);
+	void TogglePluginEditor(UINT m_nCurrentPlugin, bool onlyThisEditor = false, bool outputChain = false);
+	void ShowPluginEditorChainMenu(UINT plugin, CWnd &owner, CWnd &button);
 	void RecordParamChange(PLUGINDEX slot, PlugParamIndex param);
 	void LearnMacro(int macro, PlugParamIndex param);
 	void SetElapsedTime(ORDERINDEX nOrd, ROWINDEX nRow, bool setSamplePos);

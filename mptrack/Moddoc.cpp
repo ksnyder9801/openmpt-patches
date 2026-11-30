@@ -2758,8 +2758,24 @@ LRESULT CModDoc::OnCustomKeyMsg(WPARAM wParam, LPARAM /*lParam*/)
 }
 
 
-void CModDoc::TogglePluginEditor(UINT plugin, bool onlyThisEditor)
+void CModDoc::TogglePluginEditor(UINT plugin, bool onlyThisEditor, bool outputChain)
 {
+	if(outputChain)
+	{
+		// Stop at default output, invalid routing, or a cycle. Toggle each editor once.
+		std::bitset<MAX_MIXPLUGINS> visited;
+		while(plugin < MAX_MIXPLUGINS && !visited[plugin])
+		{
+			visited.set(plugin);
+			auto &mixPlugin = m_SndFile.m_MixPlugins[plugin];
+			const auto nextPlugin = mixPlugin.GetOutputPlugin();
+			if(mixPlugin.pMixPlugin != nullptr)
+				mixPlugin.pMixPlugin->ToggleEditor();
+			plugin = nextPlugin;
+		}
+		return;
+	}
+
 	if(plugin < MAX_MIXPLUGINS)
 	{
 		IMixPlugin *pPlugin = m_SndFile.m_MixPlugins[plugin].pMixPlugin;
@@ -2791,6 +2807,44 @@ void CModDoc::TogglePluginEditor(UINT plugin, bool onlyThisEditor)
 			pPlugin->ToggleEditor();
 		}
 	}
+}
+
+
+void CModDoc::ShowPluginEditorChainMenu(UINT plugin, CWnd &owner, CWnd &button)
+{
+	if(plugin >= MAX_MIXPLUGINS || !button.IsWindowEnabled())
+		return;
+
+	CMenu menu;
+	if(!menu.CreatePopupMenu())
+		return;
+	std::bitset<MAX_MIXPLUGINS> visited;
+	while(plugin < MAX_MIXPLUGINS && !visited[plugin])
+	{
+		visited.set(plugin);
+		const auto &mixPlugin = m_SndFile.m_MixPlugins[plugin];
+		auto name = mixPlugin.GetName();
+		if(name.empty())
+			name = mixPlugin.GetLibraryName();
+		CString label = MPT_CFORMAT("FX{}: {}")(plugin + 1, mpt::ToCString(name));
+		label.Replace(_T("&"), _T("&&"));
+		UINT flags = MF_STRING;
+		if(mixPlugin.pMixPlugin == nullptr)
+			flags |= MF_GRAYED;
+		else if(mixPlugin.pMixPlugin->GetEditor() != nullptr)
+			flags |= MF_CHECKED;
+		menu.AppendMenu(flags, plugin + 1, label);
+		plugin = mixPlugin.GetOutputPlugin();
+	}
+
+	CRect rect;
+	button.GetWindowRect(rect);
+	TPMPARAMS params{};
+	params.cbSize = sizeof(params);
+	params.rcExclude = rect;
+	const UINT selected = ::TrackPopupMenuEx(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, rect.left, rect.bottom, owner.GetSafeHwnd(), &params);
+	if(selected > 0 && selected <= MAX_MIXPLUGINS && visited[selected - 1])
+		TogglePluginEditor(selected - 1);
 }
 
 

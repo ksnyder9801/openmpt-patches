@@ -43,6 +43,7 @@ BEGIN_MESSAGE_MAP(CCtrlPatterns, CModControlDlg)
 	ON_WM_KEYDOWN()
 	ON_WM_VSCROLL()
 	ON_WM_XBUTTONUP()
+	ON_NOTIFY(BCN_DROPDOWN, IDC_PATINSTROPLUGGUI, &CCtrlPatterns::OnPluginEditorDropdown)
 	ON_COMMAND(IDC_BUTTON1,                   &CCtrlPatterns::OnSequenceNext)
 	ON_COMMAND(IDC_BUTTON2,                   &CCtrlPatterns::OnSequencePrev)
 	ON_COMMAND(ID_PLAYER_PAUSE,               &CCtrlPatterns::OnPlayerPause)
@@ -129,6 +130,9 @@ BOOL CCtrlPatterns::OnInitDialog()
 	CRect rect, rcOrderList;
 	CMainFrame *pMainFrm = CMainFrame::GetMainFrame();
 	CModControlDlg::OnInitDialog();
+#if MPT_WINNT_AT_LEAST(MPT_WIN_VISTA)
+	GetDlgItem(IDC_PATINSTROPLUGGUI)->ModifyStyle(BS_TYPEMASK, BS_SPLITBUTTON);
+#endif
 
 	if(!pMainFrm)
 		return TRUE;
@@ -1336,7 +1340,7 @@ void CCtrlPatterns::TogglePluginEditor()
 {
 	if(m_sndFile.GetInstrumentPlugin(m_nInstrument) != nullptr)
 	{
-		m_modDoc.TogglePluginEditor(m_sndFile.Instruments[m_nInstrument]->nMixPlug - 1, CInputHandler::ShiftPressed());
+		m_modDoc.TogglePluginEditor(m_sndFile.Instruments[m_nInstrument]->nMixPlug - 1, CInputHandler::ShiftPressed(), CInputHandler::CtrlPressed());
 	}
 }
 
@@ -1354,6 +1358,14 @@ BOOL CCtrlPatterns::OnMouseWheel(UINT nFlags, short zDelta, CPoint pt)
 		PostViewMessage(VIEWMSG_DOSCROLL, zDelta);
 	}
 	return CModControlDlg::OnMouseWheel(nFlags, zDelta, pt);
+}
+
+
+void CCtrlPatterns::OnPluginEditorDropdown(NMHDR *, LRESULT *result)
+{
+	if(m_sndFile.GetInstrumentPlugin(m_nInstrument) != nullptr)
+		m_modDoc.ShowPluginEditorChainMenu(m_sndFile.Instruments[m_nInstrument]->nMixPlug - 1, *this, *GetDlgItem(IDC_PATINSTROPLUGGUI));
+	*result = 0;
 }
 
 
@@ -1382,6 +1394,7 @@ CString CCtrlPatterns::GetToolTipText(UINT id, HWND) const
 	case IDC_METRONOME: s = _T("Metronome"); cmd = kcToggleMetronome; break;
 	case ID_PATTERN_VUMETERS: s = _T("VU-Meters"); break;
 	case ID_VIEWPLUGNAMES: s = _T("Show Plugins"); break;
+	case IDC_PATINSTROPLUGGUI: s = _T("Toggle Editor (Shift: close others; Ctrl: chain; arrow: menu)"); break;
 	case ID_PATTERN_CHANNELMANAGER: s = _T("Channel Manager"); cmd = kcViewChannelManager; break;
 	case ID_PATTERN_MIDIMACRO: s = _T("Zxx Macro Configuration"); cmd = kcShowMacroConfig; break;
 	case ID_PATTERN_CHORDEDIT: s = _T("Chord Editor"); cmd = kcChordEditor; break;
