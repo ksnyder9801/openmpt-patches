@@ -623,6 +623,7 @@ enum PlayBehaviour
 	kITCompatGxxCarryPortaWithIns,  // Envelope Carry quirk in Compatible Gxx mode with portamento and instrument number
 
 	// Add new play behaviours here.
+	kExplicitNoteEndsPastNotes,     // Explicit note off / cut / fade also affects this channel's background notes (MPTM).
 
 	kMaxPlayBehaviours,
 };

@@ -3178,6 +3178,12 @@ bool CSoundFile::ProcessEffects()
 					m_opl->Patch(nChn, chn.pModSample->adlib);
 				}
 
+				if(m_playBehaviour[kExplicitNoteEndsPastNotes])
+				{
+					if(note == NOTE_KEYOFF) PastNoteAction(nChn, 1);
+					else if(note == NOTE_NOTECUT) PastNoteAction(nChn, 0);
+					else if(note == NOTE_FADE) PastNoteAction(nChn, 2);
+				}
 				NoteChange(chn, note, bPorta, !(GetType() & (MOD_TYPE_XM | MOD_TYPE_MT2)), false, nChn);
 				if(continueNote)
 					chn.nPeriod = chn.nPortamentoDest;
@@ -3697,13 +3703,17 @@ bool CSoundFile::ProcessEffects()
 						}
 					}
 					KeyOff(chn);
+					if(m_playBehaviour[kExplicitNoteEndsPastNotes]) PastNoteAction(nChn, 1);
 				}
 			}
 			// This is how it's NOT supposed to sound...
 			else
 			{
 				if(m_PlayState.m_flags[SONG_FIRSTTICK])
+				{
 					KeyOff(chn);
+					if(m_playBehaviour[kExplicitNoteEndsPastNotes]) PastNoteAction(nChn, 1);
+				}
 			}
 			break;
 
@@ -5301,36 +5311,7 @@ void CSoundFile::ExtendedS3MCommands(CHANNELINDEX nChn, ModCommand::PARAM param)
 				case 1:
 				case 2:
 					{
-						for(CHANNELINDEX i = GetNumChannels(); i < m_PlayState.Chn.size(); i++)
-						{
-							ModChannel &bkChn = m_PlayState.Chn[i];
-							if (bkChn.nMasterChn == nChn + 1)
-							{
-								if (param == 1)
-								{
-									KeyOff(bkChn);
-									if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
-										m_opl->NoteOff(i);
-								} else if (param == 2)
-								{
-									bkChn.dwFlags.set(CHN_NOTEFADE);
-									if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
-										m_opl->NoteOff(i);
-								} else
-								{
-									bkChn.dwFlags.set(CHN_NOTEFADE);
-									bkChn.nFadeOutVol = 0;
-									if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
-										m_opl->NoteCut(i);
-								}
-								const ModInstrument *pIns = bkChn.pModInstrument;
-								IMixPlugin *pPlugin;
-								if(pIns != nullptr && pIns->nMixPlug && (pPlugin = m_MixPlugins[pIns->nMixPlug - 1].pMixPlugin) != nullptr)
-								{
-									pPlugin->MidiCommand(*pIns, bkChn.nNote | IMixPlugin::MIDI_NOTE_OFF, 0, m_playBehaviour[kLegacyPluginNNABehaviour] ? nChn : i);
-								}
-							}
-						}
+						PastNoteAction(nChn, param);
 					}
 					break;
 				default:  // S73-S7E
@@ -6129,6 +6110,42 @@ void CSoundFile::DoFreqSlide(ModChannel &chn, int32 &period, int32 amount, bool 
 }
 
 
+// Apply S70 / S71 / S72 to notes belonging to this pattern channel.
+void CSoundFile::PastNoteAction(CHANNELINDEX channel, uint8 action)
+{
+	for(CHANNELINDEX i = GetNumChannels(); i < m_PlayState.Chn.size(); i++)
+	{
+		ModChannel &bkChn = m_PlayState.Chn[i];
+		if (bkChn.nMasterChn == channel + 1)
+		{
+			if (action == 1)
+			{
+				KeyOff(bkChn);
+				if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
+					m_opl->NoteOff(i);
+			} else if (action == 2)
+			{
+				bkChn.dwFlags.set(CHN_NOTEFADE);
+				if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
+					m_opl->NoteOff(i);
+			} else
+			{
+				bkChn.dwFlags.set(CHN_NOTEFADE);
+				bkChn.nFadeOutVol = 0;
+				if(bkChn.dwFlags[CHN_ADLIB] && m_opl)
+					m_opl->NoteCut(i);
+			}
+			const ModInstrument *pIns = bkChn.pModInstrument;
+			IMixPlugin *pPlugin;
+			if(pIns != nullptr && pIns->nMixPlug && (pPlugin = m_MixPlugins[pIns->nMixPlug - 1].pMixPlugin) != nullptr)
+			{
+				pPlugin->MidiCommand(*pIns, bkChn.nNote | IMixPlugin::MIDI_NOTE_OFF, 0, m_playBehaviour[kLegacyPluginNNABehaviour] ? channel : i);
+			}
+		}
+	}
+}
+
+
 void CSoundFile::NoteCut(CHANNELINDEX nChn, uint32 nTick, bool cutSample)
 {
 	ModChannel &chn = m_PlayState.Chn[nChn];
@@ -6148,6 +6165,7 @@ void CSoundFile::NoteCut(CHANNELINDEX nChn, uint32 nTick, bool cutSample)
 
 	if(tickCount == nTick)
 	{
+		if(m_playBehaviour[kExplicitNoteEndsPastNotes]) PastNoteAction(nChn, 0);
 		if(cutSample)
 		{
 			// IT compatibility: Picking up a note after a Note Cut effect through a lone instrument number also restores the
