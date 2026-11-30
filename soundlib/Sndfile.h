@@ -50,6 +50,7 @@
 #include "pattern.h"
 #include "patternContainer.h"
 #include "PlayState.h"
+#include "OutputPosition.h"
 #include "plugins/PluginStructs.h"
 #include "plugins/PluginRouting.h"
 #include "plugins/PluginProcessing.h"
@@ -452,6 +453,20 @@ private:
 	PluginDiagnostics<MAX_MIXPLUGINS> m_pluginDiagnostics;
 	PluginRenderState::Configuration m_rejectedPluginRenderConfiguration;
 	bool m_pluginRenderConfigurationRejected = false;
+public:
+	struct OutputPosition
+	{
+		ORDERINDEX order = 0;
+		PATTERNINDEX pattern = 0;
+		ROWINDEX row = 0;
+		uint32 tick = 0, ticksOnRow = 0;
+		uint64 sourceFrame = 0;
+	};
+private:
+	OutputPositionQueue<OutputPosition> m_outputPositions;
+	OutputPosition m_outputPosition;
+	bool m_outputPositionInitialized = false;
+	ORDERINDEX m_outputCueOrder = ORDERINDEX_INVALID;
 #ifdef MODPLUG_TRACKER
 	std::unique_ptr<PluginWorkers> m_pluginWorkers;
 #endif
@@ -1016,6 +1031,15 @@ public:
 	PluginRoutingPlan<MAX_MIXPLUGINS> GetPluginRoutingPlan() const;
 	PluginProcessingPlan<MAX_MIXPLUGINS> GetPluginProcessingPlan() const;
 	void ResetPluginRenderState();
+	void ResetOutputPosition()
+	{
+		m_outputPositions.Reset();
+		m_outputPosition = {};
+		m_outputPositionInitialized = false;
+		m_outputCueOrder = ORDERINDEX_INVALID;
+	}
+	const OutputPosition &GetOutputPosition() const { return m_outputPosition; }
+	bool IsOutputEndReached() const { return m_PlayState.m_flags[SONG_ENDREACHED] && !m_outputPositions.PendingFrames(); }
 	PluginDiagnostics<MAX_MIXPLUGINS>::Snapshot GetPluginRenderDiagnostics() const;
 	uint64 GetPluginCompensationLatency() const
 	{

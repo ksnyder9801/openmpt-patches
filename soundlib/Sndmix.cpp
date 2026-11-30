@@ -78,6 +78,7 @@ void CSoundFile::InitPlayer(bool bReset)
 	if(bReset)
 	{
 		ResetPluginRenderState();
+		ResetOutputPosition();
 		ResetMixStat();
 		m_dryLOfsVol = m_dryROfsVol = 0;
 		m_surroundLOfsVol = m_surroundROfsVol = 0;
@@ -229,10 +230,17 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 	samplecount_t countRendered = 0;
 	samplecount_t countToRender = count;
 
-	while(!m_PlayState.m_flags[SONG_ENDREACHED] && countToRender > 0)
+	if(m_PlayState.m_flags[SONG_POSITIONCHANGED])
+	{
+		ResetOutputPosition();
+		if(!m_loadedPlugins)
+			HasPositionChanged();
+	}
+
+	while(countToRender > 0)
 	{
 		// Update Channel Data
-		if(!m_PlayState.m_nBufferCount)
+		if(!m_PlayState.m_flags[SONG_ENDREACHED] && !m_PlayState.m_nBufferCount)
 		{
 			// Last tick or fade completely processed, find out what to do next
 
@@ -244,17 +252,6 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 			{
 				// Render next tick (normal progress)
 				MPT_ASSERT(m_PlayState.m_nBufferCount > 0);
-				#ifdef MODPLUG_TRACKER
-					// Save pattern cue points for WAV rendering here (if we reached a new pattern, that is.)
-					if(m_PatternCuePoints != nullptr && (m_PatternCuePoints->empty() || m_PlayState.m_nCurrentOrder != m_PatternCuePoints->back().order))
-					{
-						PatternCuePoint cue;
-						cue.offset = countRendered;
-						cue.order = m_PlayState.m_nCurrentOrder;
-						cue.processed = false;	// We don't know the base offset in the file here. It has to be added in the main conversion loop.
-						m_PatternCuePoints->push_back(cue);
-					}
-				#endif
 			} else
 			{
 				// No new pattern data
@@ -277,7 +274,8 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 
 		}
 
-		if(m_PlayState.m_flags[SONG_ENDREACHED])
+		const bool draining = m_PlayState.m_flags[SONG_ENDREACHED];
+		if(draining)
 		{
 			// Mix done.
 
@@ -285,19 +283,20 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 			// is valid right now (0), meaning that no new row data will be processed.
 			// This would effectively prolong the last played row.
 			m_PlayState.m_nTickCount = m_PlayState.TicksOnRow();
-			break;
+			if(!m_outputPositions.PendingFrames())
+				break;
 		}
 
-		MPT_ASSERT(m_PlayState.m_nBufferCount > 0); // assert that we have actually something to do
+		MPT_ASSERT(draining || m_PlayState.m_nBufferCount > 0);
 
-		const samplecount_t countChunk = std::min({ static_cast<samplecount_t>(MIXBUFFERSIZE), static_cast<samplecount_t>(m_PlayState.m_nBufferCount), static_cast<samplecount_t>(countToRender) });
+		const samplecount_t countChunk = static_cast<samplecount_t>(std::min<uint64>({MIXBUFFERSIZE, draining ? m_outputPositions.PendingFrames() : m_PlayState.m_nBufferCount, countToRender}));
 
-		if(m_MixerSettings.NumInputChannels > 0)
+		if(!draining && m_MixerSettings.NumInputChannels > 0)
 		{
 			ProcessInputChannels(source, countChunk);
 		}
 
-		if(inputMonitor)
+		if(!draining && inputMonitor)
 		{
 			mixsample_t *buffers[NUMMIXINPUTBUFFERS];
 			for(std::size_t channel = 0; channel < NUMMIXINPUTBUFFERS; ++channel)
@@ -307,20 +306,50 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 			inputMonitor->get().Process(mpt::audio_span_planar<const mixsample_t>(buffers, m_MixerSettings.NumInputChannels, countChunk));
 		}
 
-		CreateStereoMix(countChunk);
-
-		if(m_opl)
+		if(draining)
 		{
-			m_opl->Mix(MixSoundBuffer, countChunk, m_OPLVolumeFactor * m_nVSTiVolume / 48);
-		}
+			// Flush the graph without generating new notes, sample voices, or input.
+			std::fill_n(MixSoundBuffer, countChunk * 4, mixsample_t{});
+			std::fill_n(MixRearBuffer, countChunk * 2, mixsample_t{});
+			for(auto &plugin : m_MixPlugins)
+			{
+				if(plugin.pMixPlugin)
+				{
+					auto &state = plugin.pMixPlugin->m_MixState;
+					state.dwFlags &= ~SNDMIXPLUGINSTATE::psfMixReady;
+					state.nVolDecayL = state.nVolDecayR = 0;
+				}
+			}
+		} else
+		{
+			CreateStereoMix(countChunk);
+
+			if(m_opl)
+			{
+				m_opl->Mix(MixSoundBuffer, countChunk, m_OPLVolumeFactor * m_nVSTiVolume / 48);
+			}
 
 #ifndef NO_REVERB
-		m_Reverb.Process(MixSoundBuffer, ReverbSendBuffer, m_RvbROfsVol, m_RvbLOfsVol, countChunk);
+			m_Reverb.Process(MixSoundBuffer, ReverbSendBuffer, m_RvbROfsVol, m_RvbLOfsVol, countChunk);
 #endif  // NO_REVERB
+		}
 
 		if(m_loadedPlugins)
 		{
 			ProcessPlugins(countChunk);
+		}
+
+		if(!draining)
+		{
+			OutputPosition position{m_PlayState.m_nCurrentOrder, m_PlayState.m_nPattern, m_PlayState.m_nRow, m_PlayState.m_nTickCount, m_PlayState.TicksOnRow(), 0};
+			if(!m_outputPositionInitialized)
+			{
+				m_outputPosition = position; // Hold the initial position during output priming.
+				m_outputPositionInitialized = true;
+			}
+			// Quad's rear pair bypasses the current PDC graph. Preserve its existing
+			// timing rather than trim rear audio using the front pair's position.
+			m_outputPositions.Push(countChunk, m_MixerSettings.gnChannels <= 2 ? GetPluginCompensationLatency() : 0, position);
 		}
 
 		if(m_MixerSettings.gnChannels == 1)
@@ -346,7 +375,7 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 #ifdef MODPLUG_TRACKER
 		// Metronome needs to be mixed last, so that it is not affected by global volume, plugins, DSP effects, etc...
 		// It will still be visible on VU Meters though, which is not optimal.
-		if(IsMetronomeEnabled())
+		if(!draining && IsMetronomeEnabled())
 		{
 			MixChannel(countChunk, m_metronomeChn, CHANNELINDEX_INVALID, true);
 		}
@@ -362,17 +391,44 @@ samplecount_t CSoundFile::Read(samplecount_t count, IAudioTarget &target, IAudio
 			outputMonitor->get().Process(mpt::audio_span_interleaved<const mixsample_t>(MixSoundBuffer, m_MixerSettings.gnChannels, countChunk));
 		}
 
-		target.Process(mpt::audio_span_interleaved<mixsample_t>(MixSoundBuffer, m_MixerSettings.gnChannels, countChunk));
+		// All consumers use the same output spans. Live playback preserves priming
+		// silence; file output accepts only frames with a valid source position.
+		m_outputPositions.Advance(countChunk, [&](uint64 offset, uint64 frames, uint64 sourceFrame, const OutputPosition &position)
+		{
+			m_outputPosition = position;
+			m_outputPosition.sourceFrame = sourceFrame + frames;
+			m_outputPositionInitialized = true;
+#ifdef MODPLUG_TRACKER
+			if(IsRenderingToDisc() && m_PatternCuePoints && position.order != m_outputCueOrder)
+			{
+				m_PatternCuePoints->push_back({countRendered, position.order, false});
+				m_outputCueOrder = position.order;
+			}
+#endif
+			if(IsRenderingToDisc())
+			{
+				target.Process(mpt::audio_span_interleaved<mixsample_t>(MixSoundBuffer + offset * m_MixerSettings.gnChannels, m_MixerSettings.gnChannels, static_cast<std::size_t>(frames)));
+				countRendered += static_cast<samplecount_t>(frames);
+				countToRender -= static_cast<samplecount_t>(frames);
+			}
+		});
+		if(!IsRenderingToDisc())
+		{
+			target.Process(mpt::audio_span_interleaved<mixsample_t>(MixSoundBuffer, m_MixerSettings.gnChannels, countChunk));
+			countRendered += countChunk;
+			countToRender -= countChunk;
+		}
+		m_TimingInfo.FramesRenderedInChunk += countChunk;
 
 		// Buffer ready
-		countRendered += countChunk;
-		countToRender -= countChunk;
-		m_PlayState.m_nBufferCount -= countChunk;
-		m_PlayState.m_lTotalSampleCount += countChunk;
-		m_TimingInfo.FramesRenderedInChunk += countChunk;
-		const ROWINDEX rowsPerBeat = m_PlayState.m_nCurrentRowsPerBeat ? m_PlayState.m_nCurrentRowsPerBeat : DEFAULT_ROWS_PER_BEAT;
-		if(!m_PlayState.m_nBufferCount && !m_PlayState.m_flags[SONG_PAUSED])
-			m_PlayState.m_ppqPosFract += 1.0 / (rowsPerBeat * m_PlayState.TicksOnRow());
+		if(!draining)
+		{
+			m_PlayState.m_nBufferCount -= countChunk;
+			m_PlayState.m_lTotalSampleCount += countChunk;
+			const ROWINDEX rowsPerBeat = m_PlayState.m_nCurrentRowsPerBeat ? m_PlayState.m_nCurrentRowsPerBeat : DEFAULT_ROWS_PER_BEAT;
+			if(!m_PlayState.m_nBufferCount && !m_PlayState.m_flags[SONG_PAUSED])
+				m_PlayState.m_ppqPosFract += 1.0 / (rowsPerBeat * m_PlayState.TicksOnRow());
+		}
 
 #ifdef MODPLUG_TRACKER
 		if(IsRenderingToDisc())

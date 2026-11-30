@@ -13,6 +13,7 @@
 #include "PluginRoutingTests.h"
 #include "PluginProcessingTests.h"
 #include "PluginRendererTests.h"
+#include "OutputPositionTests.h"
 #ifdef MODPLUG_TRACKER
 #include "PluginMidiTimingTests.h"
 #include "PluginWorkerTests.h"
@@ -543,6 +544,7 @@ void DoTests()
 	RunPluginRoutingTests([](bool success) { VERIFY_EQUAL(success, true); });
 	RunPluginProcessingTests([](bool success) { VERIFY_EQUAL(success, true); });
 	RunPluginRendererTests([](bool success) { VERIFY_EQUAL(success, true); });
+	RunOutputPositionTests([](bool success) { VERIFY_EQUAL(success, true); });
 #ifdef MODPLUG_TRACKER
 	RunPluginMidiTimingTests([](bool success) { VERIFY_EQUAL(success, true); });
 	RunPluginWorkerTests([](bool success) { VERIFY_EQUAL(success, true); });

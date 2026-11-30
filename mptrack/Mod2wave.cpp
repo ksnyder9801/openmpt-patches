@@ -1130,34 +1130,36 @@ void CDoWaveConvert::Run()
 	uint64 bytesWritten = 0;
 	while(true)
 	{
+		const auto framesToRead = static_cast<samplecount_t>(std::min<uint64>(MIXBUFFERSIZE, ullMaxSamples - ullSamples));
+		if(!framesToRead) break;
 		UINT lRead = 0;
 		if(m_Settings.normalize)
 		{
-			lRead = ReadInterleaved(m_SndFile, normalizeBuffer, channels, MIXBUFFERSIZE, dithers);
+			lRead = ReadInterleaved(m_SndFile, normalizeBuffer, channels, framesToRead, dithers);
 		} else
 		{
 			switch(fileEnc->GetSampleFormat())
 			{
 			case SampleFormat::Float64:
-				lRead = ReadInterleaved(m_SndFile, buffer.float64, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.float64, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Float32:
-				lRead = ReadInterleaved(m_SndFile, buffer.float32, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.float32, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Int32:
-				lRead = ReadInterleaved(m_SndFile, buffer.int32, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.int32, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Int24:
-				lRead = ReadInterleaved(m_SndFile, buffer.int24, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.int24, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Int16:
-				lRead = ReadInterleaved(m_SndFile, buffer.int16, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.int16, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Int8:
-				lRead = ReadInterleaved(m_SndFile, buffer.int8, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.int8, channels, framesToRead, dithers);
 				break;
 			case SampleFormat::Unsigned8:
-				lRead = ReadInterleaved(m_SndFile, buffer.uint8, channels, MIXBUFFERSIZE, dithers);
+				lRead = ReadInterleaved(m_SndFile, buffer.uint8, channels, framesToRead, dithers);
 				break;
 			}
 		}

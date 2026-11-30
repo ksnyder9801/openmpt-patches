@@ -604,6 +604,7 @@ void CSoundFile::ResetPluginRenderState()
 	CriticalSection cs;
 	if(m_pluginRenderer)
 	{
+		ResetOutputPosition();
 		for(auto &plugin : m_MixPlugins)
 		{
 			if(plugin.pMixPlugin)
@@ -660,6 +661,7 @@ bool CSoundFile::ProcessPluginsCompensated(uint32 nCount, bool positionChanged)
 	if(!m_pluginRenderer || !m_pluginRenderer->Matches(configuration))
 	{
 		ResetPluginRenderState();
+		ResetOutputPosition();
 		// Routing and reported latency can change while playing. Reconfigure
 		// only at a block boundary; steady-state rendering never allocates.
 		// If preparation fails, use the legacy renderer for this configuration.
@@ -693,6 +695,7 @@ bool CSoundFile::ProcessPluginsCompensated(uint32 nCount, bool positionChanged)
 	if(positionChanged)
 	{
 		m_pluginRenderer->Reset();
+		ResetOutputPosition();
 		for(auto &plugin : m_MixPlugins)
 		{
 			if(plugin.pMixPlugin)

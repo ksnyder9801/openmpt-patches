@@ -1148,11 +1148,14 @@ bool CMainFrame::DoNotification(DWORD dwSamplesRead, int64 streamPosition)
 
 	// Add an entry to the notification history
 
-	Notification notification(notifyType, notifyItem, streamPosition, m_pSndFile->m_PlayState.m_nRow, m_pSndFile->m_PlayState.m_nTickCount, m_pSndFile->m_PlayState.TicksOnRow(), m_pSndFile->m_PlayState.m_nCurrentOrder, m_pSndFile->m_PlayState.m_nPattern, m_pSndFile->GetMixStat(), static_cast<uint8>(m_pSndFile->m_MixerSettings.gnChannels), static_cast<uint8>(m_pSndFile->m_MixerSettings.NumInputChannels));
+	// Position already follows the audio through PDC. Device buffering is handled
+	// by timestampSamples as before; do not add the plugin latency a second time.
+	const auto &position = m_pSndFile->GetOutputPosition();
+	Notification notification(notifyType, notifyItem, streamPosition, position.row, position.tick, position.ticksOnRow, position.order, position.pattern, m_pSndFile->GetMixStat(), static_cast<uint8>(m_pSndFile->m_MixerSettings.gnChannels), static_cast<uint8>(m_pSndFile->m_MixerSettings.NumInputChannels));
 
 	m_pSndFile->ResetMixStat();
 
-	if(m_pSndFile->m_PlayState.m_flags[SONG_ENDREACHED]) notification.type.set(Notification::EOS);
+	if(m_pSndFile->IsOutputEndReached()) notification.type.set(Notification::EOS);
 
 	if(notifyType[Notification::Sample])
 	{
