@@ -2052,9 +2052,33 @@ static void TimeoutSplashScreen()
 /////////////////////////////////////////////////////////////////////////////
 // Idle-time processing
 
+BOOL CTrackApp::IsIdleMessage(MSG *message)
+{
+	// JUCE uses WM_USER+123 to dispatch its internal queue through a hidden
+	// window. Background queue traffic and timer callbacks can otherwise cause
+	// hundreds of redundant MFC command-UI broadcasts per second.
+	const bool privatePluginMessage = message->message == WM_USER + 123;
+	const bool callbackTimer = message->message == WM_TIMER && message->lParam != 0;
+	m_skipIdleCommandUI = false;
+	if((privatePluginMessage || callbackTimer) && m_pMainWnd && TrackerSettings::Instance().MiscFilterPluginIdleUpdates)
+	{
+		// Thread timer callbacks and invisible foreign-window callbacks still run
+		// in DispatchMessage. They need not refresh the tracker's command state.
+		const bool foreignInvisibleWindow = message->hwnd && message->hwnd != m_pMainWnd->m_hWnd
+			&& !::IsChild(m_pMainWnd->m_hWnd, message->hwnd) && !::IsWindowVisible(message->hwnd)
+			&& !CWnd::FromHandlePermanent(message->hwnd);
+		m_skipIdleCommandUI = (callbackTimer && !message->hwnd) || foreignInvisibleWindow;
+	}
+	return CWinApp::IsIdleMessage(message);
+}
+
+
 BOOL CTrackApp::OnIdle(LONG lCount)
 {
-	BOOL b = CWinApp::OnIdle(lCount);
+	// MFC's count-1 pass cleans temporary maps without broadcasting command-UI
+	// updates. Still run the application idle work below at its usual cadence.
+	const LONG mfcIdleCount = (lCount == 0 && m_skipIdleCommandUI && TrackerSettings::Instance().MiscFilterPluginIdleUpdates) ? 1 : lCount;
+	BOOL b = CWinApp::OnIdle(mfcIdleCount);
 
 	TimeoutSplashScreen();
 

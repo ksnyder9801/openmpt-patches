@@ -215,6 +215,7 @@ TrackerSettings::TrackerSettings(SettingsContainer &conf)
 	, MiscFlushFileBuffersOnSave(conf, UL_("Misc"), UL_("FlushFileBuffersOnSave"), true)
 	, MiscCacheCompleteFileBeforeLoading(conf, UL_("Misc"), UL_("CacheCompleteFileBeforeLoading"), false)
 	, MiscUseSingleInstance(conf, UL_("Misc"), UL_("UseSingleInstance"), false)
+	, MiscFilterPluginIdleUpdates(conf, UL_("Misc"), UL_("FilterPluginIdleUpdates"), true)
 	// Sound Settings
 	, m_SoundShowRecordingSettings(false)
 	, m_SoundShowDeprecatedDevices(conf, UL_("Sound Settings"), UL_("ShowDeprecatedDevices"), false)

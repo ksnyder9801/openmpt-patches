@@ -202,6 +202,7 @@ protected:
 	MIDIMacroConfig m_MidiCfg;
 
 	DWORD m_dwLastPluginIdleCall = 0;
+	bool m_skipIdleCommandUI = false;
 
 public:
 	CTrackApp();
@@ -374,6 +375,7 @@ protected:
 	int ExitInstance() override;
 	int ExitInstanceImpl();
 	BOOL OnIdle(LONG lCount) override;
+	BOOL IsIdleMessage(MSG *message) override;
 	//}}AFX_VIRTUAL
 
 	// Implementation
