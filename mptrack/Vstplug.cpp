@@ -1676,6 +1676,9 @@ void CVstPlugin::HardAllNotesOff()
 	const bool isWavestation = GetUID() == FourCC("KLWV");
 	const bool isSawer = GetUID() == FourCC("SaWR");
 	const bool isTranceGate = GetUID() == FourCC("TTGA");
+	// Serum 2.1.5 performs expensive work for each All Sound Off message.
+	// Keep controller reset, All Notes Off and tracked individual note-offs.
+	const bool isSerum2 = m_Factory.libraryName == P_("Serum 2") || m_Factory.libraryName == P_("Serum 2 FX");
 	for(uint8 mc = 0; mc < m_MidiCh.size(); mc++)
 	{
 		PlugInstrChannel &channel = m_MidiCh[mc];
@@ -1697,7 +1700,8 @@ void CVstPlugin::HardAllNotesOff()
 			// Image-Line Sawer takes ages to execute this CC.
 			MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_AllNotesOff, mc, 0));
 		}
-		MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_AllSoundOff, mc, 0));
+		if(!isSerum2)
+			MidiSend(MIDIEvents::CC(MIDIEvents::MIDICC_AllSoundOff, mc, 0));
 
 		for(std::size_t i = 0; i < std::size(channel.noteOnMap); i++)	//all notes
 		{
