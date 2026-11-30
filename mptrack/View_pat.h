@@ -21,6 +21,8 @@
 #include "PatternEditorDialogs.h"
 #include "PatternClipboard.h"
 #include "UpdateHints.h"
+#include "PatternSamplePreview.h"
+#include <map>
 
 OPENMPT_NAMESPACE_BEGIN
 
@@ -116,6 +118,24 @@ protected:
 	};
 
 	CFastBitmap m_Dib;
+	struct SamplePreview
+	{
+		int first = 0, end = 0;
+		SAMPLEINDEX sample = 0;
+		double framesPerPixel = 0;
+		PatternSamplePreview::Cursor cursor;
+		PatternSamplePreview::Loop loop;
+	};
+	struct SamplePreviewPeaks
+	{
+		const void *data = nullptr;
+		SmpLength length = 0;
+		uint8 channels = 0, bytesPerValue = 0;
+		PatternSamplePreview::Peaks peaks;
+	};
+	std::map<SAMPLEINDEX, SamplePreviewPeaks> m_samplePreviewPeaks;
+	std::vector<std::vector<SamplePreview>> BuildSamplePreviews(PATTERNINDEX pattern, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel);
+	void DrawSamplePreview(const SamplePreview &preview, ROWINDEX row, int x, int width, int background);
 	CDC m_offScreenDC, m_vuMeterDC;
 	CBitmap m_offScreenBitmap, m_vuMeterBitmap;
 	CEditCommand *m_pEditWnd = nullptr;

@@ -459,6 +459,7 @@ public:
 	bool GetBlendMode() const { return m_nBlendOffset != 0; }
 	void SetBlendColor(COLORREF cr);
 	void SetSize(int x, int y);
+	void BackgroundSpan(int x, int y, int width, uint8 background, uint8 color);
 	int GetWidth() const { return m_Dib.bmiHeader.biWidth; }
 };
 

@@ -2417,6 +2417,20 @@ void CFastBitmap::TextBlt(int x, int y, int cx, int cy, int srcx, int srcy, MODP
 }
 
 
+void CFastBitmap::BackgroundSpan(int x, int y, int width, uint8 background, uint8 color)
+{
+	if(y < 0 || y >= m_Dib.bmiHeader.biHeight)
+		return;
+	const int end = std::min(x + width, static_cast<int>(m_Dib.bmiHeader.biWidth));
+	for(int i = std::max(x, 0); i < end; i++)
+	{
+		auto &pixel = m_Dib.DibBits[(m_Dib.bmiHeader.biHeight - 1 - y) * m_Dib.bmiHeader.biWidth + i];
+		if(pixel == background + m_nBlendOffset)
+			pixel = color + m_nBlendOffset;
+	}
+}
+
+
 void CFastBitmap::SetSize(int x, int y)
 {
 	if(x > 4)
