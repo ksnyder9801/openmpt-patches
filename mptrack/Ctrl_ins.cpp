@@ -2994,7 +2994,15 @@ BOOL CCtrlInstruments::PreTranslateMessage(MSG *pMsg)
 			(pMsg->message == WM_SYSKEYDOWN) || (pMsg->message == WM_KEYDOWN))
 		{
 			CInputHandler *ih = CMainFrame::GetInputHandler();
-			if (ih->KeyEvent(kCtxCtrlInstruments, ih->Translate(*pMsg)) != kcNull)
+			const auto event = ih->Translate(*pMsg);
+			// Letter keys in the instrument selector preview notes without taking focus from number entry.
+			if(pMsg->hwnd == ::GetDlgItem(m_hWnd, IDC_EDIT_INSTRUMENT) && m_hWndView
+			   && event.key >= 'A' && event.key <= 'Z' && !ih->GetModifierMask().test_any_except(ModShift))
+			{
+				if(ih->KeyEvent(kCtxViewInstruments, event, CWnd::FromHandle(m_hWndView), true) != kcNull)
+					return TRUE;
+			}
+			if (ih->KeyEvent(kCtxCtrlInstruments, event) != kcNull)
 				return true; // Mapped to a command, no need to pass message on.
 		}
 

@@ -42,7 +42,7 @@ public:
 
 public:
 	CInputHandler(CWnd *mainframe);
-	CommandID KeyEvent(const InputTargetContext context, const KeyboardEvent &event, CWnd *pSourceWnd = nullptr);
+	CommandID KeyEvent(const InputTargetContext context, const KeyboardEvent &event, CWnd *pSourceWnd = nullptr, bool bypassTextBox = false);
 	static KeyboardEvent Translate(const MSG &msg);
 	static KeyEventType GetKeyEventType(const MSG &msg);
 	static KeyEventType GetKeyEventType(UINT nFlags);

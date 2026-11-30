@@ -2756,7 +2756,15 @@ BOOL CCtrlSamples::PreTranslateMessage(MSG *pMsg)
 			(pMsg->message == WM_SYSKEYDOWN) || (pMsg->message == WM_KEYDOWN))
 		{
 			CInputHandler* ih = CMainFrame::GetInputHandler();
-			if (ih->KeyEvent(kCtxViewSamples, ih->Translate(*pMsg)) != kcNull)
+			const auto event = ih->Translate(*pMsg);
+			// Letter keys in the sample selector preview notes without taking focus from number entry.
+			if(pMsg->hwnd == m_EditSample.m_hWnd && m_hWndView
+			   && event.key >= 'A' && event.key <= 'Z' && !ih->GetModifierMask().test_any_except(ModShift))
+			{
+				if(ih->KeyEvent(kCtxViewSamples, event, CWnd::FromHandle(m_hWndView), true) != kcNull)
+					return TRUE;
+			}
+			if (ih->KeyEvent(kCtxViewSamples, event) != kcNull)
 				return true; // Mapped to a command, no need to pass message on.
 		}
 
