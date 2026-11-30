@@ -92,9 +92,9 @@ CommandID CInputHandler::SendCommands(CWnd *wnd, const KeyMapRange &cmd)
 }
 
 
-CommandID CInputHandler::KeyEvent(const InputTargetContext context, const KeyboardEvent &event, CWnd *pSourceWnd)
+CommandID CInputHandler::KeyEvent(const InputTargetContext context, const KeyboardEvent &event, CWnd *pSourceWnd, bool bypassTextBox)
 {
-	if(IsKeyPressHandledByTextBox(event.key, ::GetFocus()))
+	if(!bypassTextBox && IsKeyPressHandledByTextBox(event.key, ::GetFocus()))
 		return kcNull;
 
 	KeyMapRange cmd = m_keyMap.equal_range(KeyCombination(context, GetModifierMask(), event.key, event.keyEventType));
