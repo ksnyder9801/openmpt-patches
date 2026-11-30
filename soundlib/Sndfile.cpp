@@ -908,6 +908,8 @@ double CSoundFile::GetCurrentBPM() const
 
 void CSoundFile::ResetPlayPos()
 {
+	ResetOutputPosition();
+	m_PlayState.m_flags.set(SONG_POSITIONCHANGED);
 	const auto muteFlag = GetChannelMuteFlag();
 	for(CHANNELINDEX i = 0; i < m_PlayState.Chn.size(); i++)
 		m_PlayState.Chn[i].Reset(ModChannel::resetSetPosFull, *this, i, muteFlag);
@@ -985,10 +987,12 @@ void CSoundFile::SetCurrentOrder(ORDERINDEX nOrder)
 	}
 
 	m_PlayState.m_flags.reset(SONG_FADINGSONG | SONG_ENDREACHED);
+	m_PlayState.m_flags.set(SONG_POSITIONCHANGED);
 }
 
 void CSoundFile::SuspendPlugins()
 {
+	ResetOutputPosition();
 	if(m_pluginRenderer)
 		m_pluginRenderer->Reset();
 	for(auto &plug : m_MixPlugins)
