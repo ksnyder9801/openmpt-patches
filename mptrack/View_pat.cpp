@@ -27,6 +27,7 @@
 #include "Reporting.h"
 #include "resource.h"
 #include "SampleEditorDialogs.h"  // For amplification dialog (which is re-used from sample editor)
+#include "SelectPluginDialog.h"
 #include "WindowMessages.h"
 #include "../common/misc_util.h"
 #include "../soundlib/MIDIEvents.h"
@@ -134,7 +135,7 @@ BEGIN_MESSAGE_MAP(CViewPattern, CModScrollView)
 	ON_COMMAND_RANGE(ID_CHANGE_PCNOTE_PARAM, ID_CHANGE_PCNOTE_PARAM + ModCommand::maxColumnValue, &CViewPattern::OnSelectPCNoteParam)
 	ON_UPDATE_COMMAND_UI(ID_EDIT_UNDO,			&CViewPattern::OnUpdateUndo)
 	ON_UPDATE_COMMAND_UI(ID_EDIT_REDO,			&CViewPattern::OnUpdateRedo)
-	ON_COMMAND_RANGE(ID_PLUGSELECT, ID_PLUGSELECT+MAX_MIXPLUGINS, &CViewPattern::OnSelectPlugin)
+	ON_COMMAND_RANGE(ID_PLUGSELECT, ID_PLUGSELECT+MAX_MIXPLUGINS+1, &CViewPattern::OnSelectPlugin)
 	//}}AFX_MSG_MAP
 END_MESSAGE_MAP()
 
@@ -6507,6 +6508,15 @@ void CViewPattern::OnSelectPlugin(UINT nID)
 	if(plugChannel < sndFile->GetNumChannels())
 	{
 		PLUGINDEX newPlug = static_cast<PLUGINDEX>(nID - ID_PLUGSELECT);
+		bool createdPlugin = false;
+		if(newPlug == MAX_MIXPLUGINS + 1)
+		{
+			const PLUGINDEX slot = CSelectPluginDlg::CreateInEmptySlot(*GetDocument(), this);
+			if(slot == PLUGINDEX_INVALID)
+				return;
+			newPlug = slot + 1;
+			createdPlugin = true;
+		}
 		if(newPlug <= MAX_MIXPLUGINS && newPlug != sndFile->ChnSettings[plugChannel].nMixPlugin)
 		{
 			sndFile->ChnSettings[plugChannel].nMixPlugin = newPlug;
@@ -6516,6 +6526,8 @@ void CViewPattern::OnSelectPlugin(UINT nID)
 			}
 			InvalidateChannelsHeaders();
 		}
+		if(createdPlugin && sndFile->m_MixPlugins[newPlug - 1].pMixPlugin && !sndFile->m_MixPlugins[newPlug - 1].pMixPlugin->GetEditor())
+			sndFile->m_MixPlugins[newPlug - 1].pMixPlugin->ToggleEditor();
 	}
 }
 
@@ -6590,6 +6602,8 @@ bool CViewPattern::BuildPluginCtxMenu(HMENU hMenu, UINT nChn, const CSoundFile &
 			AppendMenu(hMenu, flags, ID_PLUGSELECT + plug, s);
 		}
 	}
+	const bool haveEmptySlot = std::any_of(std::begin(sndFile.m_MixPlugins), std::end(sndFile.m_MixPlugins), [](const auto &plugin) { return !plugin.IsValidPlugin(); });
+	AppendMenu(hMenu, MF_STRING | (haveEmptySlot ? 0 : MF_GRAYED), ID_PLUGSELECT + MAX_MIXPLUGINS + 1, _T("New Plugin..."));
 	return true;
 }
 

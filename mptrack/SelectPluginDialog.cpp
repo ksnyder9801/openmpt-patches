@@ -25,12 +25,33 @@
 #include "TrackerSettings.h"
 #include "../common/mptStringBuffer.h"
 #include "../pluginBridge/BridgeWrapper.h"
+#include "../soundlib/mod_specifications.h"
 #include "../soundlib/plugins/PluginManager.h"
 #include "../soundlib/plugins/PlugInterface.h"
 #include "mpt/string/utility.hpp"
 
 
 OPENMPT_NAMESPACE_BEGIN
+
+
+PLUGINDEX CSelectPluginDlg::CreateInEmptySlot(CModDoc &doc, CWnd *parent, PLUGINDEX firstSlot)
+{
+	for(PLUGINDEX slot = firstSlot; slot < MAX_MIXPLUGINS; slot++)
+	{
+		if(doc.GetSoundFile().m_MixPlugins[slot].IsValidPlugin())
+			continue;
+		CSelectPluginDlg dlg(&doc, slot, parent);
+		if(dlg.DoModal() == IDOK && doc.GetSoundFile().m_MixPlugins[slot].IsValidPlugin())
+		{
+			if(doc.GetSoundFile().GetModSpecifications().supportsPlugins)
+				doc.SetModified();
+			return slot;
+		}
+		return PLUGINDEX_INVALID;
+	}
+	Reporting::Error(firstSlot ? "All following plugin slots are used." : "All plugin slots are used.", "Unable to add new plugin");
+	return PLUGINDEX_INVALID;
+}
 
 /////////////////////////////////////////////////////////////////////////////////
 // Plugin selection dialog

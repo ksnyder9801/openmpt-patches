@@ -44,6 +44,7 @@ BEGIN_MESSAGE_MAP(CViewGlobals, CFormView)
 	ON_WM_HSCROLL()
 	ON_WM_VSCROLL()
 	ON_WM_DESTROY()
+	ON_NOTIFY(BCN_DROPDOWN, IDC_BUTTON2, &CViewGlobals::OnPluginEditorDropdown)
 	
 	ON_MESSAGE(WM_MOD_MDIACTIVATE,   &CViewGlobals::OnMDIDeactivate)
 	ON_MESSAGE(WM_MOD_MDIDEACTIVATE, &CViewGlobals::OnMDIDeactivate)
@@ -191,6 +192,9 @@ void CViewGlobals::OnInitialUpdate()
 	m_nCurrentPlugin = 0;
 	m_nCurrentParam = 0;
 	CFormView::OnInitialUpdate();
+#if MPT_WINNT_AT_LEAST(MPT_WIN_VISTA)
+	m_BtnEdit.ModifyStyle(BS_TYPEMASK, BS_SPLITBUTTON);
+#endif
 	EnableToolTips();
 
 	if (pFrame)
@@ -617,6 +621,22 @@ void CViewGlobals::PopulateChannelPlugins(UpdateHint hint, const CObject *pObj)
 		{
 			PLUGINDEX sel = sndFile.ChnSettings[nChn].nMixPlugin ? sndFile.ChnSettings[nChn].nMixPlugin - 1 : PLUGINDEX_INVALID;
 			m_CbnEffects[ichn].Update(PluginComboBox::Config{PluginComboBox::ShowNoPlugin}.Hint(hint, pObj).CurrentSelection(sel), sndFile);
+			// Keep the action separate from the combo's zero-based plugin indices.
+			auto &combo = m_CbnEffects[ichn];
+			for(int item = combo.GetCount() - 1; item >= 0; item--)
+			{
+				if(combo.GetItemData(item) == MAX_MIXPLUGINS)
+					combo.DeleteString(item);
+			}
+			for(const auto &plugin : sndFile.m_MixPlugins)
+			{
+				if(!plugin.IsValidPlugin())
+				{
+					combo.SetItemData(combo.AddString(_T("New Plugin...")), MAX_MIXPLUGINS);
+					break;
+				}
+			}
+			combo.SetSelection(sel);
 		}
 	}
 }
@@ -962,6 +982,18 @@ void CViewGlobals::OnFxChanged(const CHANNELINDEX chnMod4)
 		CSoundFile &sndFile = pModDoc->GetSoundFile();
 		CHANNELINDEX nChn = m_nActiveTab * CHANNELS_IN_TAB + chnMod4;
 		PLUGINDEX nfx = m_CbnEffects[chnMod4].GetSelection().value_or(PLUGINDEX_INVALID);
+		bool createdPlugin = false;
+		if(m_CbnEffects[chnMod4].GetRawSelection() >= 0 && m_CbnEffects[chnMod4].GetItemData(m_CbnEffects[chnMod4].GetRawSelection()) == MAX_MIXPLUGINS)
+		{
+			nfx = CSelectPluginDlg::CreateInEmptySlot(*pModDoc, this);
+			if(nfx == PLUGINDEX_INVALID)
+			{
+				PopulateChannelPlugins(PluginHint().Names());
+				return;
+			}
+			m_CbnEffects[chnMod4].SetSelection(nfx);
+			createdPlugin = true;
+		}
 		if(nfx == PLUGINDEX_INVALID)
 			nfx = 0;
 		else
@@ -974,6 +1006,8 @@ void CViewGlobals::OnFxChanged(const CHANNELINDEX chnMod4)
 				pModDoc->SetModified();
 			pModDoc->UpdateAllViews(this, GeneralHint(nChn).Channels());
 		}
+		if(createdPlugin && sndFile.m_MixPlugins[nfx - 1].pMixPlugin && !sndFile.m_MixPlugins[nfx - 1].pMixPlugin->GetEditor())
+			sndFile.m_MixPlugins[nfx - 1].pMixPlugin->ToggleEditor();
 	}
 }
 
@@ -1353,8 +1387,16 @@ void CViewGlobals::OnEditPlugin()
 {
 	CModDoc *pModDoc = GetDocument();
 	if ((m_nCurrentPlugin >= MAX_MIXPLUGINS) || (!pModDoc)) return;
-	pModDoc->TogglePluginEditor(m_nCurrentPlugin, CInputHandler::ShiftPressed());
+	pModDoc->TogglePluginEditor(m_nCurrentPlugin, CInputHandler::ShiftPressed(), CInputHandler::CtrlPressed());
 	return;
+}
+
+
+void CViewGlobals::OnPluginEditorDropdown(NMHDR *, LRESULT *result)
+{
+	if(auto *doc = GetDocument())
+		doc->ShowPluginEditorChainMenu(m_nCurrentPlugin, *this, m_BtnEdit);
+	*result = 0;
 }
 
 
@@ -1824,6 +1866,9 @@ BOOL CViewGlobals::OnToolTipText(UINT, NMHDR *pNMHDR, LRESULT *pResult)
 				const auto gain = GetDocument()->GetSoundFile().m_MixPlugins[m_nCurrentPlugin].GetGain();
 				text = CModDoc::LinearToDecibelsString(gain ? gain : 10, 10.0);
 			}
+			break;
+		case IDC_BUTTON2:
+			text = _T("Toggle Editor (Shift: close others; Ctrl: chain; arrow: menu)");
 			break;
 		case IDC_BUTTON5:
 			text = _T("Previous Plugin");

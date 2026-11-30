@@ -196,6 +196,7 @@ protected:
 	afx_msg void OnEnableResonance();
 	afx_msg void OnEditSampleMap();
 	afx_msg void TogglePluginEditor();
+	afx_msg void OnPluginEditorDropdown(NMHDR *, LRESULT *result);
 	afx_msg LRESULT OnCustomKeyMsg(WPARAM, LPARAM);
 	afx_msg void OnCbnSelchangeCombotuning();
 	afx_msg void OnEnChangeEditPitchTempoLock();

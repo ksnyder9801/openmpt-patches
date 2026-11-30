@@ -163,6 +163,7 @@ protected:
 	afx_msg void OnSpecialMixProcessingChanged();
 
 	afx_msg void OnOutputRoutingChanged();
+	afx_msg void OnPluginEditorDropdown(NMHDR *, LRESULT *result);
 	afx_msg void OnPrevPlugin();
 	afx_msg void OnNextPlugin();
 	afx_msg void OnDestroy();

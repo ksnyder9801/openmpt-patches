@@ -59,6 +59,8 @@ protected:
 public:
 	CSelectPluginDlg(CModDoc *pModDoc, PLUGINDEX pluginSlot, CWnd *parent);
 	~CSelectPluginDlg();
+	// Returns the new zero-based slot, or PLUGINDEX_INVALID on cancellation or failure.
+	static PLUGINDEX CreateInEmptySlot(CModDoc &doc, CWnd *parent, PLUGINDEX firstSlot = 0);
 
 	static VSTPluginLib *ScanPlugins(const mpt::PathString &path, CWnd *parent);
 	static bool VerifyPlugin(VSTPluginLib *plug, CWnd *parent);

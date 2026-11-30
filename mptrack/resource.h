@@ -1152,7 +1152,7 @@
 #define ID_PRESET_SET                   33920
 // From here: Command range [ID_PRESET_SET, ID_PRESET_SET + PRESETS_PER_GROUP]
 #define ID_PLUGSELECT                   35000
-// From here: Command range [ID_PLUGSELECT, ID_PLUGSELECT + MAX_MIXPLUGINS]
+// From here: Command range [ID_PLUGSELECT, ID_PLUGSELECT + MAX_MIXPLUGINS + 1]
 #define ID_VSTMACRO_INFO                36002
 #define ID_VSTINPUT_INFO                36003
 #define ID_FILE_NEWMOD_PC               36004

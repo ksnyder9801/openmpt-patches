@@ -271,6 +271,7 @@ protected:
 	afx_msg void OnEditUndo();
 	afx_msg void OnUpdateRecord(CCmdUI *pCmdUI);
 	afx_msg void TogglePluginEditor();
+	afx_msg void OnPluginEditorDropdown(NMHDR *, LRESULT *result);
 	afx_msg void OnToggleOverflowPaste();
 	afx_msg void OnSequenceNumChanged();
 	afx_msg void OnOpenInstrumentDropdown() { m_instrDropdownOpen = true; }

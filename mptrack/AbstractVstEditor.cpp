@@ -18,6 +18,7 @@
 #include "Mainfrm.h"
 #include "Mptrack.h"
 #include "Reporting.h"
+#include "SelectPluginDialog.h"
 #include "resource.h"
 #include "VstPresets.h"
 #include "Vstplug.h"
@@ -92,6 +93,7 @@ BEGIN_MESSAGE_MAP(CAbstractVstEditor, ResizableDialog)
 	ON_COMMAND_RANGE(ID_PRESET_SET, ID_PRESET_SET + PRESETS_PER_GROUP, &CAbstractVstEditor::OnSetPreset)
 	ON_MESSAGE(WM_MOD_KEYCOMMAND,	&CAbstractVstEditor::OnCustomKeyMsg) //rewbs.customKeys
 	ON_COMMAND_RANGE(ID_PLUGSELECT, ID_PLUGSELECT + MAX_MIXPLUGINS, &CAbstractVstEditor::OnToggleEditor) //rewbs.patPlugName
+	ON_COMMAND(ID_PLUGSELECT + MAX_MIXPLUGINS + 1, &CAbstractVstEditor::OnCreateOutputPlugin)
 	ON_COMMAND_RANGE(ID_SELECTINST, ID_SELECTINST + MAX_INSTRUMENTS, &CAbstractVstEditor::OnSetInputInstrument) //rewbs.patPlugName
 	ON_COMMAND_RANGE(ID_LEARN_MACRO_FROM_PLUGGUI, ID_LEARN_MACRO_FROM_PLUGGUI + kSFxMacros, &CAbstractVstEditor::PrepareToLearnMacro)
 END_MESSAGE_MAP()
@@ -819,6 +821,17 @@ void CAbstractVstEditor::UpdateOutputMenu()
 			m_OutputMenu.AppendMenu(MF_STRING | MF_GRAYED, NULL, name);
 		}
 	}
+	bool haveEmptySlot = false;
+	const auto &plugins = m_VstPlugin.GetSoundFile().m_MixPlugins;
+	for(PLUGINDEX slot = m_VstPlugin.GetSlot() + 1; slot < MAX_MIXPLUGINS; slot++)
+	{
+		if(!plugins[slot].IsValidPlugin())
+		{
+			haveEmptySlot = true;
+			break;
+		}
+	}
+	m_OutputMenu.AppendMenu(MF_STRING | ((haveEmptySlot && m_VstPlugin.GetModDoc()) ? 0 : MF_GRAYED), ID_PLUGSELECT + MAX_MIXPLUGINS + 1, _T("New Plugin..."));
 	pInfoMenu->InsertMenu(1, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(m_OutputMenu.m_hMenu), _T("Ou&tputs"));
 }
 
@@ -946,6 +959,23 @@ INSTRUMENTINDEX CAbstractVstEditor::GetBestInstrumentCandidate() const
 
 	// Just take the first instrument that points to this plug..
 	return modDoc->HasInstrumentForPlugin(m_VstPlugin.m_nSlot);
+}
+
+
+void CAbstractVstEditor::OnCreateOutputPlugin()
+{
+	CModDoc *doc = m_VstPlugin.GetModDoc();
+	if(!doc)
+		return;
+	const PLUGINDEX source = m_VstPlugin.GetSlot();
+	const PLUGINDEX output = CSelectPluginDlg::CreateInEmptySlot(*doc, this, source + 1);
+	if(output == PLUGINDEX_INVALID)
+		return;
+	doc->GetSoundFile().m_MixPlugins[source].SetOutputPlugin(output);
+	doc->UpdateAllViews(nullptr, PluginHint(source + 1).Info());
+	UpdateOutputMenu();
+	if(auto *plugin = doc->GetSoundFile().m_MixPlugins[output].pMixPlugin; plugin && !plugin->GetEditor())
+		plugin->ToggleEditor();
 }
 
 
