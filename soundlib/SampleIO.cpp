@@ -815,7 +815,7 @@ size_t SampleIO::WriteSample(std::ostream &f, const ModSample &sample, SmpLength
 		return 0;
 	}
 
-	std::array<std::byte, mpt::IO::BUFFERSIZE_TINY> writeBuffer;
+	std::vector<std::byte> writeBuffer(mpt::IO::BUFFERSIZE_NORMAL);
 	mpt::IO::WriteBuffer<std::ostream> fb{f, mpt::as_span(writeBuffer)};
 
 	SmpLength numSamples = sample.nLength;
