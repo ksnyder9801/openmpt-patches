@@ -28,6 +28,7 @@ public:
 	using CDialog::CDialog;
 
 	BOOL OnInitDialog() override;
+	BOOL OnCommand(WPARAM wParam, LPARAM lParam) override;
 	BOOL PreTranslateMessage(MSG *pMsg) override;
 	INT_PTR OnToolHitTest(CPoint point, TOOLINFO *pTI) const override;
 

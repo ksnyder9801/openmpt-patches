@@ -48,6 +48,8 @@ protected:
 	CHANNELINDEX m_nActiveTab = 0;
 	CHANNELINDEX m_lastEdit = CHANNELINDEX_INVALID;
 	PLUGINDEX m_nCurrentPlugin = 0;
+	bool m_suspended = false;
+	bool m_refreshPending = false;
 
 	CComboBox m_CbnSpecialMixProcessing;
 	CSpinButtonCtrl m_SpinMixGain;
@@ -69,10 +71,14 @@ public:
 	void PopulateChannelPlugins(UpdateHint hint, const CObject *pObj = nullptr);
 	void BuildEmptySlotList(std::vector<PLUGINDEX> &emptySlots);
 	bool MovePlug(PLUGINDEX src, PLUGINDEX dest, bool bAdjustPat = AdjustPattern);
+	void SaveViewState();
+	void Suspend();
+	void Resume();
 
 public:
 	//{{AFX_VIRTUAL(CViewGlobals)
 	void OnInitialUpdate() override;
+	BOOL OnCommand(WPARAM wParam, LPARAM lParam) override;
 	void DoDataExchange(CDataExchange *pDX) override;
 	void OnUpdate(CView *pSender, LPARAM lHint, CObject *pHint) override;
 	INT_PTR OnToolHitTest(CPoint point, TOOLINFO *pTI) const override;

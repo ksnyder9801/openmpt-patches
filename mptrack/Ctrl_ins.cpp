@@ -1044,6 +1044,9 @@ BOOL CCtrlInstruments::OnInitDialog()
 	m_ToolBar.AddButton(IDC_INSTRUMENT_PLAY, TIMAGE_PREVIEW);
 	m_SpinInstrument.SetRange(0, 0);
 	m_SpinInstrument.EnableWindow(FALSE);
+	m_ComboNNA.SetRedraw(FALSE);
+	m_ComboDCT.SetRedraw(FALSE);
+	m_ComboDCA.SetRedraw(FALSE);
 	// NNA
 	m_ComboNNA.AddString(_T("Note Cut"));
 	m_ComboNNA.AddString(_T("Continue"));
@@ -1059,6 +1062,13 @@ BOOL CCtrlInstruments::OnInitDialog()
 	m_ComboDCA.AddString(_T("Note Cut"));
 	m_ComboDCA.AddString(_T("Note Off"));
 	m_ComboDCA.AddString(_T("Note Fade"));
+	m_ComboNNA.SetRedraw(TRUE);
+	m_ComboNNA.Invalidate(FALSE);
+	m_ComboDCT.SetRedraw(TRUE);
+	m_ComboDCT.Invalidate(FALSE);
+	m_ComboDCA.SetRedraw(TRUE);
+	m_ComboDCA.Invalidate(FALSE);
+
 	// FadeOut Volume
 	m_SpinFadeOut.SetRange(0, 8192);
 	// Global Volume
@@ -1073,6 +1083,9 @@ BOOL CCtrlInstruments::OnInitDialog()
 	m_EditPWD.SubclassDlgItem(IDC_PITCHWHEELDEPTH, this);
 	m_EditPWD.AllowFractions(false);
 
+	m_CbnResampling.SetRedraw(FALSE);
+	m_CbnFilterMode.SetRedraw(FALSE);
+	m_CbnPluginVolumeHandling.SetRedraw(FALSE);
 	const auto resamplingModes = Resampling::AllModes();
 	m_CbnResampling.SetItemData(m_CbnResampling.AddString(_T("Default")), SRCMODE_DEFAULT);
 	for(auto mode : resamplingModes)
@@ -1088,6 +1101,13 @@ BOOL CCtrlInstruments::OnInitDialog()
 	m_CbnPluginVolumeHandling.AddString(_T("MIDI volume"));
 	m_CbnPluginVolumeHandling.AddString(_T("Dry/Wet ratio"));
 	m_CbnPluginVolumeHandling.AddString(_T("None"));
+
+	m_CbnResampling.SetRedraw(TRUE);
+	m_CbnResampling.Invalidate(FALSE);
+	m_CbnFilterMode.SetRedraw(TRUE);
+	m_CbnFilterMode.Invalidate(FALSE);
+	m_CbnPluginVolumeHandling.SetRedraw(TRUE);
+	m_CbnPluginVolumeHandling.Invalidate(FALSE);
 
 	// Vol/Pan Swing
 	m_SliderVolSwing.SetRange(0, 100);
@@ -1231,8 +1251,6 @@ void CCtrlInstruments::OnActivatePage(LPARAM lParam)
 		m_parent.InstrumentChanged(static_cast<INSTRUMENTINDEX>(lParam));
 	}
 
-	m_CbnMixPlug.Update(PluginComboBox::Config{PluginComboBox::ShowNoPlugin | PluginComboBox::ShowEmptySlots}, m_sndFile);
-
 	CChildFrame *pFrame = (CChildFrame *)GetParentFrame();
 	InstrumentViewState &instrumentState = pFrame->GetInstrumentViewState();
 	if(instrumentState.initialInstrument != 0)
@@ -1317,6 +1335,10 @@ void CCtrlInstruments::UpdateView(UpdateHint hint, CObject *pObj)
 {
 	if(pObj == this)
 		return;
+	// Populate all lists before restoring the first instrument selection.
+	// Cached pages receive subsequent plugin-name and module-type hints.
+	if(!m_initialized)
+		hint.ModType();
 	if (hint.GetType()[HINT_MPTOPTIONS])
 	{
 		m_ToolBar.UpdateStyle();
@@ -1325,7 +1347,7 @@ void CCtrlInstruments::UpdateView(UpdateHint hint, CObject *pObj)
 	LockControls();
 	if(hint.ToType<PluginHint>().GetType()[HINT_PLUGINNAMES | HINT_MODTYPE])
 	{
-		m_CbnMixPlug.Update(PluginComboBox::Config{hint, pObj}, m_sndFile);
+		m_CbnMixPlug.Update(PluginComboBox::Config{hint, pObj}.Flags(PluginComboBox::ShowNoPlugin | PluginComboBox::ShowEmptySlots), m_sndFile);
 	}
 	if(hint.ToType<GeneralHint>().GetType()[HINT_TUNINGS | HINT_MODTYPE])
 	{
@@ -1414,19 +1436,28 @@ void CCtrlInstruments::UpdateView(UpdateHint hint, CObject *pObj)
 		m_EditPitchTempoLock.EnableWindow(onlyMPT);
 		m_CheckPitchTempoLock.EnableWindow(onlyMPT);
 
-		// MIDI Channel
-		// XM has no "mapped" MIDI channels.
-		m_CbnMidiCh.ResetContent();
-		for(int ich = MidiNoChannel; ich <= (onlyITandMPT ? MidiMappedChannel : MidiLastChannel); ich++)
+		// MIDI Channel: these entries only change with the mapped-channel option.
+		const int lastChannel = onlyITandMPT ? MidiMappedChannel : MidiLastChannel;
+		if(m_CbnMidiCh.GetCount() != lastChannel - MidiNoChannel + 1)
 		{
-			CString s;
-			if (ich == MidiNoChannel)
-				s = _T("None");
-			else if (ich == MidiMappedChannel)
-				s = _T("Mapped");
-			else
-				s.Format(_T("%i"), ich);
-			m_CbnMidiCh.SetItemData(m_CbnMidiCh.AddString(s), ich);
+			const bool wasVisible = (m_CbnMidiCh.GetStyle() & WS_VISIBLE) != 0;
+			m_CbnMidiCh.SetRedraw(FALSE);
+			m_CbnMidiCh.ResetContent();
+			for(int ich = MidiNoChannel; ich <= lastChannel; ich++)
+			{
+				CString s;
+				if (ich == MidiNoChannel)
+					s = _T("None");
+				else if (ich == MidiMappedChannel)
+					s = _T("Mapped");
+				else
+					s.Format(_T("%i"), ich);
+				m_CbnMidiCh.SetItemData(m_CbnMidiCh.AddString(s), ich);
+			}
+			m_CbnMidiCh.SetRedraw(TRUE);
+			if(!wasVisible)
+				m_CbnMidiCh.ShowWindow(SW_HIDE);
+			m_CbnMidiCh.Invalidate(FALSE);
 		}
 	}
 	if(hintType[HINT_MODTYPE | HINT_INSTRUMENT | HINT_INSNAMES])
