@@ -37,6 +37,8 @@ enum VendorSpecificOpCodes : int32
 	kEndGetProgram,
 	// Call the VSTPluginMain entry point again (for shell plugins)
 	kCallVSTPluginMain,
+	// Enable the bridge-side Kontakt cache for this instance’s state restores.
+	kSetKontaktDirectoryCache,
 
 	// Constant for identifying our vendor-specific opcodes
 	kVendorOpenMPT = Vst::FourCC("OMPT"),

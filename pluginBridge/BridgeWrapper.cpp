@@ -17,6 +17,7 @@
 #include "../mptrack/Mptrack.h"
 #include "../mptrack/Vstplug.h"
 #include "../mptrack/ExceptionHandler.h"
+#include "../mptrack/TrackerSettings.h"
 #include "../common/mptFileIO.h"
 #include "mpt/fs/fs.hpp"
 #include "mpt/io_file/fstream.hpp"
@@ -453,6 +454,13 @@ bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGen
 	} else if(initMsg.init.result != 1)
 	{
 		throw BridgeException(mpt::ToUnicode(initMsg.init.str));
+	}
+
+	if(TrackerSettings::Instance().BrokenPluginsWorkaroundKontaktDirectoryCacheBridge)
+	{
+		BridgeMessage cacheMsg;
+		cacheMsg.Dispatch(effVendorSpecific, kVendorOpenMPT, kSetKontaktDirectoryCache, 0, 1.0f, 0);
+		SendToBridge(cacheMsg);
 	}
 
 	if(m_sharedMem->effect.flags & effFlagsCanReplacing)

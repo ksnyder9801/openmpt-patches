@@ -48,6 +48,13 @@
 #include "../misc/WriteMemoryDump.h"
 #include "Bridge.h"
 
+#if MPT_ARCH_AMD64 && !MPT_WIN_BEFORE(MPT_WIN_VISTA)
+#include "../mptrack/KontaktDirectoryCache.h"
+#define MPT_BRIDGE_KONTAKT_CACHE 1
+#else
+#define MPT_BRIDGE_KONTAKT_CACHE 0
+#endif
+
 
 // Crash handler for writing memory dumps
 static LONG WINAPI CrashHandler(_EXCEPTION_POINTERS *pExceptionInfo)
@@ -605,6 +612,13 @@ void PluginBridge::DispatchToPlugin(DispatchMsg &msg)
 			msg.result = 1;
 			switch(msg.value)
 			{
+			case kSetKontaktDirectoryCache:
+#if MPT_BRIDGE_KONTAKT_CACHE
+				m_kontaktDirectoryCache = msg.opt == 1.0f;
+#else
+				msg.result = 0;
+#endif
+				break;
 			case kUpdateEffectStruct:
 				UpdateEffectStruct();
 				break;
@@ -703,7 +717,19 @@ void PluginBridge::DispatchToPlugin(DispatchMsg &msg)
 	//std::cout << "about to dispatch " << msg.opcode << " to effect...";
 	//std::flush(std::cout);
 	bool exception = false;
-	msg.result = static_cast<int32>(DispatchSEH(m_nativeEffect, static_cast<VstOpcodeToPlugin>(msg.opcode), msg.index, static_cast<intptr_t>(msg.value), ptr, msg.opt, exception));
+	{
+#if MPT_BRIDGE_KONTAKT_CACHE
+		std::optional<KontaktDirectoryCache::Scope> cache;
+		if(msg.opcode == effSetChunk && m_kontaktDirectoryCache && !m_isAudioThread)
+		{
+			if(m_kontaktDirectoryCacheVersion == -2)
+				m_kontaktDirectoryCacheVersion = KontaktDirectoryCache::ValidateModule(m_library);
+			if(m_kontaktDirectoryCacheVersion >= 0)
+				cache.emplace(m_library, m_kontaktDirectoryCacheVersion);
+		}
+#endif
+		msg.result = static_cast<int32>(DispatchSEH(m_nativeEffect, static_cast<VstOpcodeToPlugin>(msg.opcode), msg.index, static_cast<intptr_t>(msg.value), ptr, msg.opt, exception));
+	}
 	if(exception && msg.opcode != effClose)
 	{
 		msg.type = MsgHeader::exceptionMsg;

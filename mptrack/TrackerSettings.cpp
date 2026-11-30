@@ -344,6 +344,8 @@ TrackerSettings::TrackerSettings(SettingsContainer &conf)
 	, BrokenPluginsWorkaroundSyncStartupCrashRecovery(conf, UL_("Broken Plugins Workarounds"), UL_("SyncStartupCrashRecovery"), false)
 	, BrokenPluginsWorkaroundVSTMaskAllCrashes(conf, UL_("Broken Plugins Workarounds"), UL_("VSTMaskAllCrashes"), true)  // TODO: really should be false
 	, BrokenPluginsWorkaroundVSTNeverUnloadAnyPlugin(conf, UL_("Broken Plugins Workarounds"), UL_("VSTNeverUnloadAnyPlugin"), false)
+	, BrokenPluginsWorkaroundKontaktDirectoryCache(conf, UL_("Broken Plugins Workarounds"), UL_("KontaktDirectoryCache"), false)
+	, BrokenPluginsWorkaroundKontaktDirectoryCacheBridge(conf, UL_("Broken Plugins Workarounds"), UL_("KontaktDirectoryCacheBridge"), false)
 #if defined(MPT_ENABLE_UPDATE)
 	// Update
 	, UpdateEnabled(conf, UL_("Update"), UL_("Enabled"), true)

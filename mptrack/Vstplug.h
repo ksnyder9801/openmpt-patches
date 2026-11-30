@@ -63,6 +63,7 @@ private:
 
 #if defined(MODPLUG_TRACKER)
 	ExceptionHandler::Context m_Ectx;
+	int m_kontaktDirectoryCacheVersion = -2;  // Unchecked until first opted-in restore.
 #endif // MODPLUG_TRACKER
 
 public:
