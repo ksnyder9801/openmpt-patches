@@ -817,6 +817,8 @@ public:
 	Setting<uint32> MixerVolumeRampUpMicroseconds;
 	Setting<uint32> MixerVolumeRampDownMicroseconds;
 	Setting<uint32> MixerNumInputChannels;
+	Setting<bool> PluginLatencyCompensation;
+	Setting<uint32> PluginProcessingWorkers;
 	MixerSettings GetMixerSettings() const;
 	void SetMixerSettings(const MixerSettings &settings);
 

@@ -363,6 +363,13 @@ intptr_t VSTCALLBACK CVstPlugin::MasterCallBack(AEffect *effect, VstOpcodeToHost
 			sndFile = &pVstPlugin->GetSoundFile();
 	}
 
+	if(pVstPlugin && pVstPlugin->m_workerActive.load())
+	{
+		bool handled = false;
+		auto result = pVstPlugin->WorkerHostCallback(opcode, index, value, ptr, opt, handled);
+		if(handled) return result;
+	}
+
 	switch(opcode)
 	{
 	// Called when plugin param is changed via gui
@@ -985,6 +992,9 @@ CVstPlugin::CVstPlugin(bool maskCrashes, HMODULE hLibrary, VSTPluginLib &factory
 	, timeInfo{}
 	, isBridged(IsBridged(effect))
 {
+	m_workerVendor = TrackerSettings::Instance().vstHostVendorString.Get().c_str();
+	m_workerProduct = TrackerSettings::Instance().vstHostProductString.Get().c_str();
+	m_workerVendorVersion = TrackerSettings::Instance().vstHostVendorVersion;
 	// Open plugin and initialize data structures
 	Initialize();
 
@@ -1432,6 +1442,7 @@ void CVstPlugin::Resume()
 
 void CVstPlugin::Suspend()
 {
+	vstEvents.ClearAll();
 	if(m_isResumed)
 	{
 		Dispatch(effStopProcess, 0, 0, nullptr, 0.0f);
@@ -1458,10 +1469,12 @@ void CVstPlugin::PositionChanged()
 
 
 // Send events to plugin. Returns true if there are events left to be processed.
-void CVstPlugin::ProcessVSTEvents()
+void CVstPlugin::ProcessVSTEvents(uint32 numFrames)
 {
 	// Process VST events
-	if(m_Effect.dispatcher != nullptr && vstEvents.Finalise() > 0)
+	const auto count = HasRenderEventTiming() && !m_flushingMidi
+		? vstEvents.Finalise(numFrames, GetRenderEventInputLatency()) : vstEvents.Finalise();
+	if(m_Effect.dispatcher != nullptr && count > 0)
 	{
 		DWORD exception = SETryOrError([&](){ m_Effect.dispatcher(&m_Effect, effProcessEvents, 0, 0, &vstEvents, 0); });
 		ResetSilence();
@@ -1489,7 +1502,7 @@ void CVstPlugin::ReceiveVSTEvents(const VstEvents *events)
 	// This should probably use GetOutputPlugList here if we ever get to support multiple output plugins.
 	PLUGINDEX receiver = m_pMixStruct->GetOutputPlugin();
 
-	if(receiver != PLUGINDEX_INVALID)
+	if(receiver < MAX_MIXPLUGINS)
 	{
 		IMixPlugin *plugin = m_SndFile.m_MixPlugins[receiver].pMixPlugin;
 		CVstPlugin *vstPlugin = dynamic_cast<CVstPlugin *>(plugin);
@@ -1498,8 +1511,19 @@ void CVstPlugin::ReceiveVSTEvents(const VstEvents *events)
 		{
 			if(vstPlugin != nullptr)
 			{
-				// Directly enqueue the message and preserve as much of the event data as possible (e.g. delta frames, which are currently not used by OpenMPT but might be by plugins)
-				vstPlugin->vstEvents.Enqueue(ev);
+				// Generated offsets are on the source plugin's input timeline.
+				// Apply only the additional delay needed at a forward receiver;
+				// the event queue preserves deltaFrames across block boundaries.
+				if(vstPlugin->HasRenderEventTiming() && receiver > m_nSlot)
+				{
+					const auto sourceLatency = GetRenderEventInputLatency();
+					const auto targetLatency = vstPlugin->GetRenderEventInputLatency();
+					const auto delay = targetLatency > sourceLatency ? targetLatency - sourceLatency : 0;
+					vstPlugin->vstEvents.Enqueue(ev, false, delay);
+				} else
+				{
+					vstPlugin->vstEvents.Enqueue(ev, false, uint64{0});
+				}
 			} else if(plugin != nullptr)
 			{
 				if(ev->type == kVstMidiType)
@@ -1538,9 +1562,101 @@ void CVstPlugin::ReceiveVSTEvents(const VstEvents *events)
 }
 
 
+const char *CVstPlugin::WorkerFallbackReason() const
+{
+	if(isBridged) return "Bridged plugin";
+	if(const auto reason = m_workerState.Reason()) return reason;
+	if(!m_isInitialized) return "Plugin not initialized";
+	if(m_recordMIDIOut) return "MIDI output recording";
+	if(m_recordAutomation.load()) return "Automation recording";
+	const auto output = m_pMixStruct->GetOutputPlugin();
+	if(output < MAX_MIXPLUGINS && m_SndFile.m_MixPlugins[output].pMixPlugin
+		&& dynamic_cast<CVstPlugin *>(m_SndFile.m_MixPlugins[output].pMixPlugin) == nullptr)
+		return "MIDI output routed to a non-VST plugin";
+	return nullptr;
+}
+
+
+void CVstPlugin::ProcessOnWorker(float *outL, float *outR, uint32 frames, PluginStereoDelay &delay)
+{
+	m_workerActive.store(true);
+	try { ProcessWithDryDelay(outL, outR, frames, delay); }
+	catch(...) { m_workerActive.store(false); throw; }
+	m_workerActive.store(false);
+}
+
+
+intptr_t CVstPlugin::WorkerHostCallback(VstOpcodeToHost opcode, int32 index, intptr_t value, void *ptr, float opt, bool &handled)
+{
+	handled = true;
+	switch(opcode)
+	{
+	// Instance state or immutable song state; no global locks or UI services.
+	case audioMasterVersion: case audioMasterCurrentId: case audioMasterPinConnected:
+	case audioMasterWantMidi: case audioMasterGetTime: case audioMasterProcessEvents:
+	case audioMasterTempoAt: case audioMasterGetNumAutomatableParameters:
+	case audioMasterGetSampleRate: case audioMasterGetBlockSize:
+	case audioMasterGetOutputLatency: case audioMasterWillReplaceOrAccumulate:
+	case audioMasterGetCurrentProcessLevel: case audioMasterGetAutomationState:
+	case audioMasterVendorSpecific: case audioMasterGetLanguage:
+		handled = false;
+		return 0;
+	case audioMasterGetVendorString:
+		if(ptr) strcpy(static_cast<char *>(ptr), m_workerVendor.c_str());
+		return ptr ? 1 : 0;
+	case audioMasterGetProductString:
+		if(ptr) strcpy(static_cast<char *>(ptr), m_workerProduct.c_str());
+		return ptr ? 1 : 0;
+	case audioMasterGetVendorVersion: return m_workerVendorVersion;
+	case audioMasterGetInputLatency: case audioMasterGetParameterQuantization:
+		return 0;
+	case audioMasterCanDo:
+		if(!ptr) return 0;
+		// Synchronous UI and I/O changes cannot complete during worker DSP.
+		if(!strcmp(static_cast<char *>(ptr), HostCanDo::openFileSelector)
+			|| !strcmp(static_cast<char *>(ptr), HostCanDo::closeFileSelector)
+			|| !strcmp(static_cast<char *>(ptr), HostCanDo::acceptIOChanges)) return -1;
+		handled = false;
+		return 0;
+	case audioMasterAutomate: case audioMasterIdle: case audioMasterIOChanged:
+	case audioMasterNeedIdle: case audioMasterSizeWindow: case audioMasterUpdateDisplay:
+	case audioMasterBeginEdit: case audioMasterEndEdit:
+		// Replay shared host operations after the barrier. Keep harmless
+		// notifications eligible; retire callbacks which need further auditing.
+		if(!VstWorkerState::CanDeferWithoutRetiring(opcode, m_recordAutomation.load())) m_workerState.Retire(opcode);
+		if(!m_workerCallbacks.Push({opcode, index, value, opt}))
+		{
+			m_workerState.RetireOverflow();
+			return 0;
+		}
+		return opcode == audioMasterNeedIdle || opcode == audioMasterSizeWindow ? 1 : 0;
+	default:
+		// Pointer-bearing synchronous services cannot be replayed later.
+		m_workerState.Retire(opcode);
+		return 0;
+	}
+}
+
+
+void CVstPlugin::FinishWorkerProcessing()
+{
+	m_workerCallbacks.Drain([&](const VstWorkerCallbacks::Call &call) {
+		MasterCallBack(&m_Effect, call.opcode, call.index, call.value, nullptr, call.opt);
+	});
+	const int bypass = m_workerBypass.exchange(-1);
+	if(bypass >= 0) IMixPlugin::Bypass(bypass != 0);
+	std::vector<mpt::ustring> errors;
+	{
+		std::lock_guard<std::mutex> lock(m_workerErrorsMutex);
+		errors.swap(m_workerErrors);
+	}
+	for(const auto &error : errors) ReportPlugException(error);
+}
+
+
 void CVstPlugin::Process(float *pOutL, float *pOutR, uint32 numFrames)
 {
-	ProcessVSTEvents();
+	ProcessVSTEvents(numFrames);
 
 	// If the plugin is found & ok, continue
 	if(m_pProcessFP != nullptr && m_mixBuffer.Ok())
@@ -1663,6 +1779,14 @@ bool CVstPlugin::MidiSend(mpt::const_byte_span midiData)
 
 void CVstPlugin::HardAllNotesOff()
 {
+	vstEvents.ClearAll();
+	struct FlushScope
+	{
+		bool &target;
+		bool previous;
+		~FlushScope() { target = previous; }
+	} flushScope{m_flushingMidi, m_flushingMidi};
+	m_flushingMidi = true;
 	constexpr uint32 SCRATCH_BUFFER_SIZE = 64;
 	float out[2][SCRATCH_BUFFER_SIZE]; // scratch buffers
 
@@ -1816,13 +1940,25 @@ CAbstractVstEditor *CVstPlugin::OpenEditor()
 void CVstPlugin::Bypass(bool bypass)
 {
 	Dispatch(effSetBypass, bypass ? 1 : 0, 0, nullptr, 0.0f);
-	IMixPlugin::Bypass(bypass);
+	if(m_workerActive.load())
+	{
+		m_pMixStruct->Info.SetBypass(bypass);
+		m_workerBypass.store(bypass ? 1 : 0);
+		m_workerState.RetireFailure();
+	} else
+	{
+		IMixPlugin::Bypass(bypass);
+	}
 }
 
 
 void CVstPlugin::NotifySongPlaying(bool playing)
 {
 	m_isSongPlaying = playing;
+	// Stop notifications run on the coordinator after active rendering ends.
+	// Do not reset on auto-suspend or seek: a recurring request stays serial
+	// for the remainder of this playback session.
+	if(!playing) m_workerState.PlaybackStopped();
 }
 
 
@@ -1846,6 +1982,13 @@ bool CVstPlugin::CanRecieveMidiEvents()
 
 void CVstPlugin::ReportPlugException(const mpt::ustring &text) const
 {
+	if(m_workerActive.load())
+	{
+		m_workerState.RetireFailure();
+		std::lock_guard<std::mutex> lock(m_workerErrorsMutex);
+		m_workerErrors.push_back(text);
+		return;
+	}
 	CVstPluginManager::ReportPlugException(MPT_UFORMAT("{} (Plugin: {})")(text, m_Factory.libraryName));
 }
 

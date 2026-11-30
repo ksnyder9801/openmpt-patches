@@ -51,6 +51,13 @@
 #include "patternContainer.h"
 #include "PlayState.h"
 #include "plugins/PluginStructs.h"
+#include "plugins/PluginRouting.h"
+#include "plugins/PluginProcessing.h"
+#include "plugins/PluginRenderer.h"
+#include "plugins/PluginDiagnostics.h"
+#ifdef MODPLUG_TRACKER
+#include "plugins/PluginWorkers.h"
+#endif
 #include "RowVisitor.h"
 
 #include "mpt/audio/span.hpp"
@@ -440,6 +447,14 @@ private:
 	mixsample_t MixRearBuffer[MIXBUFFERSIZE * 2];
 	// Non-interleaved plugin processing buffer
 	float MixFloatBuffer[2][MIXBUFFERSIZE];
+	using PluginRenderState = PluginRenderer<MAX_MIXPLUGINS, MIXBUFFERSIZE>;
+	std::unique_ptr<PluginRenderState> m_pluginRenderer;
+	PluginDiagnostics<MAX_MIXPLUGINS> m_pluginDiagnostics;
+	PluginRenderState::Configuration m_rejectedPluginRenderConfiguration;
+	bool m_pluginRenderConfigurationRejected = false;
+#ifdef MODPLUG_TRACKER
+	std::unique_ptr<PluginWorkers> m_pluginWorkers;
+#endif
 	mixsample_t MixInputBuffer[NUMMIXINPUTBUFFERS][MIXBUFFERSIZE];
 
 	// End-of-sample pop reduction tail level
@@ -994,8 +1009,19 @@ public:
 private:
 	void ProcessDSP(uint32 countChunk);
 	void ProcessPlugins(uint32 nCount);
+	bool ProcessPluginsCompensated(uint32 nCount, bool positionChanged);
 	void ProcessInputChannels(IAudioSource &source, std::size_t countChunk);
 public:
+	// Snapshot under the same audio lock used for editing plugin routing.
+	PluginRoutingPlan<MAX_MIXPLUGINS> GetPluginRoutingPlan() const;
+	PluginProcessingPlan<MAX_MIXPLUGINS> GetPluginProcessingPlan() const;
+	void ResetPluginRenderState();
+	PluginDiagnostics<MAX_MIXPLUGINS>::Snapshot GetPluginRenderDiagnostics() const;
+	uint64 GetPluginCompensationLatency() const
+	{
+		return m_MixerSettings.PluginLatencyCompensation && m_pluginRenderer
+			? m_pluginRenderer->GetProcessing().outputLatency : 0;
+	}
 	samplecount_t GetTotalSampleCount() const { return m_PlayState.m_lTotalSampleCount; }
 	bool HasPositionChanged() { bool b = m_PlayState.m_flags[SONG_POSITIONCHANGED]; m_PlayState.m_flags.reset(SONG_POSITIONCHANGED); return b; }
 	bool IsRenderingToDisc() const { return m_bIsRendering; }

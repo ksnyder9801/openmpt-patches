@@ -14,6 +14,7 @@
 
 #include "../Snd_defs.h"
 #include "openmpt/base/Endian.hpp"
+#include "PluginLatency.h"
 
 OPENMPT_NAMESPACE_BEGIN
 
@@ -74,6 +75,8 @@ struct SNDMIXPLUGIN
 	SNDMIXPLUGININFO Info = {};
 	float fDryRatio = 0;
 	int32 defaultProgram = 0;
+	int32 latencyOffset = 0;  // Signed PDC correction in samples, saved per slot.
+	uint64 GetEffectiveLatency(uint32 reported) const { return PluginEffectiveLatency(reported, latencyOffset); }
 	int32 editorX = 0, editorY = 0;
 
 #if defined(MPT_ENABLE_CHARSET_LOCALE)

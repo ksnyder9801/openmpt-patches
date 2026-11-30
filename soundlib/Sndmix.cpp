@@ -54,7 +54,11 @@ void CSoundFile::SetMixerSettings(const MixerSettings &mixersettings)
 		||
 		(mixersettings.gnChannels != m_MixerSettings.gnChannels)
 		||
-		(mixersettings.MixerFlags != m_MixerSettings.MixerFlags))
+		(mixersettings.MixerFlags != m_MixerSettings.MixerFlags)
+		||
+		(mixersettings.PluginLatencyCompensation != m_MixerSettings.PluginLatencyCompensation)
+		||
+		(mixersettings.PluginProcessingWorkers != m_MixerSettings.PluginProcessingWorkers))
 		reset = true;
 	m_MixerSettings = mixersettings;
 	InitPlayer(reset);
@@ -73,6 +77,7 @@ void CSoundFile::InitPlayer(bool bReset)
 {
 	if(bReset)
 	{
+		ResetPluginRenderState();
 		ResetMixStat();
 		m_dryLOfsVol = m_dryROfsVol = 0;
 		m_surroundLOfsVol = m_surroundROfsVol = 0;

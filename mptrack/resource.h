@@ -1336,14 +1336,21 @@
 #define ID_CONVERT_NORMAL_TO_SUSTAIN    44655
 #define ID_CONVERT_SUSTAIN_TO_NORMAL    44656
 
+#define IDD_PLUGIN_DIAGNOSTICS          543
+#define IDC_PLUGIN_DIAGNOSTICS          2518
+#define ID_PLUGIN_DIAGNOSTICS           44657
+#define ID_PLUGIN_REPORTED_LATENCY      44658
+#define ID_PLUGIN_PATH_LATENCY          44659
+#define ID_PLUGIN_LATENCY_OFFSET        44660
+
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_3D_CONTROLS                     1
-#define _APS_NEXT_RESOURCE_VALUE        543
-#define _APS_NEXT_COMMAND_VALUE         44657
-#define _APS_NEXT_CONTROL_VALUE         2518
+#define _APS_NEXT_RESOURCE_VALUE        544
+#define _APS_NEXT_COMMAND_VALUE         44661
+#define _APS_NEXT_CONTROL_VALUE         2519
 #define _APS_NEXT_SYMED_VALUE           901
 #endif
 #endif

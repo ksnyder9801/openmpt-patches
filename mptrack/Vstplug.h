@@ -19,6 +19,8 @@
 #include "../soundlib/Mixer.h"
 #include <VstDefinitions.h>
 #include "plugins/VstEventQueue.h"
+#include "plugins/VstWorkerCallbacks.h"
+#include "plugins/VstWorkerState.h"
 #if defined(MODPLUG_TRACKER)
 #include "ExceptionHandler.h"
 #endif // MODPLUG_TRACKER
@@ -52,6 +54,16 @@ protected:
 	bool m_positionChanged : 1;
 
 	VstEventQueue vstEvents;  // MIDI events that should be sent to the plugin
+	bool m_flushingMidi = false;
+	std::atomic<bool> m_workerActive{false};
+	mutable VstWorkerState m_workerState;
+	VstWorkerCallbacks m_workerCallbacks;
+	mutable std::mutex m_workerErrorsMutex;
+	mutable std::vector<mpt::ustring> m_workerErrors;
+	std::atomic<int> m_workerBypass{-1};
+	std::string m_workerVendor, m_workerProduct;
+	intptr_t m_workerVendorVersion = 0;
+	intptr_t WorkerHostCallback(Vst::VstOpcodeToHost opcode, int32 index, intptr_t value, void *ptr, float opt, bool &handled);
 
 	Vst::VstTimeInfo timeInfo{};
 
@@ -116,7 +128,7 @@ public:
 	int32 GetUID() const override;
 	int32 GetVersion() const override;
 	void Idle() override;
-	uint32 GetLatency() const override { return m_Effect.initialDelay; }
+	uint32 GetLatency() const override { return m_Effect.initialDelay > 0 ? static_cast<uint32>(m_Effect.initialDelay) : 0; }
 
 	// Check if programs should be stored as chunks or parameters
 	bool ProgramsAreChunks() const override { return (m_Effect.flags & Vst::effFlagsProgramChunks) != 0; }
@@ -161,9 +173,14 @@ public:
 	void SaveAllParameters() override;
 	void RestoreAllParameters(int32 program) override;
 	void Process(float *pOutL, float *pOutR, uint32 numFrames) override;
+	const char *WorkerFallbackReason() const override;
+	bool CanProcessOnWorker() const override { return WorkerFallbackReason() == nullptr; }
+	void ProcessOnWorker(float *outL, float *outR, uint32 frames, PluginStereoDelay &delay) override;
+	void FinishWorkerProcessing() override;
 	using IMixPlugin::MidiSend;
 	bool MidiSend(mpt::const_byte_span midiData) override;
 	void HardAllNotesOff() override;
+	void ResetRenderEventTiming() override { vstEvents.ResetScheduled(); }
 	void NotifySongPlaying(bool playing) override;
 
 	void Resume() override;
@@ -189,7 +206,7 @@ protected:
 	bool InitializeIOBuffers();
 
 	// Process incoming and outgoing VST events.
-	void ProcessVSTEvents();
+	void ProcessVSTEvents(uint32 numFrames);
 	void ReceiveVSTEvents(const Vst::VstEvents *events);
 
 	void ReportPlugException(const mpt::ustring &text) const;

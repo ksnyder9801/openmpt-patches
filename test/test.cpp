@@ -10,6 +10,13 @@
 
 #include "stdafx.h"
 #include "test.h"
+#include "PluginRoutingTests.h"
+#include "PluginProcessingTests.h"
+#include "PluginRendererTests.h"
+#ifdef MODPLUG_TRACKER
+#include "PluginMidiTimingTests.h"
+#include "PluginWorkerTests.h"
+#endif
 
 
 #ifdef ENABLE_TESTS
@@ -505,6 +512,41 @@ void DoTests()
 	DO_TEST(TestSampleConversion);
 	DO_TEST(TestITCompression);
 	DO_TEST(TestMIDIMacroParser);
+#ifndef MODPLUG_NO_FILESAVE
+	// Per-slot PDC offsets survive plugin chunk serialization, including signed
+	// limits. Zero offsets keep the legacy chunk layout and reset stale values.
+	{
+		auto source = std::make_unique<CSoundFile>();
+		auto &slot = source->m_MixPlugins[0];
+		slot.Info.dwPluginId1 = 1;
+		for(int32 offset : {int32_min, -512, 0, 512, int32_max})
+		{
+			slot.latencyOffset = offset;
+			std::ostringstream stream;
+			const auto size = source->SaveMixPlugins(&stream, false);
+			const auto data = stream.str();
+			VERIFY_EQUAL(size, data.size());
+			FileReader file(mpt::byte_cast<mpt::const_byte_span>(mpt::as_span(data)));
+			file.Skip(4);
+			FileReader chunk = file.ReadChunk(file.ReadUint32LE());
+			SNDMIXPLUGIN loaded;
+			loaded.latencyOffset = 123;
+			CSoundFile::ReadMixPluginChunk(chunk, loaded);
+			VERIFY_EQUAL(loaded.latencyOffset, offset);
+		}
+		VERIFY_EQUAL(PluginEffectiveLatency(512, -512), 0u);
+		VERIFY_EQUAL(PluginEffectiveLatency(512, -1024), 0u);
+		VERIFY_EQUAL(PluginEffectiveLatency(512, 1024), 1536u);
+		VERIFY_EQUAL(PluginEffectiveLatency(uint32_max, int32_max), uint64(6442450942));
+	}
+#endif
+	RunPluginRoutingTests([](bool success) { VERIFY_EQUAL(success, true); });
+	RunPluginProcessingTests([](bool success) { VERIFY_EQUAL(success, true); });
+	RunPluginRendererTests([](bool success) { VERIFY_EQUAL(success, true); });
+#ifdef MODPLUG_TRACKER
+	RunPluginMidiTimingTests([](bool success) { VERIFY_EQUAL(success, true); });
+	RunPluginWorkerTests([](bool success) { VERIFY_EQUAL(success, true); });
+#endif
 
 	// slower tests, require opening a CModDoc
 	DO_TEST(TestPCnoteSerialization);

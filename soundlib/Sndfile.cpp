@@ -989,12 +989,16 @@ void CSoundFile::SetCurrentOrder(ORDERINDEX nOrder)
 
 void CSoundFile::SuspendPlugins()
 {
+	if(m_pluginRenderer)
+		m_pluginRenderer->Reset();
 	for(auto &plug : m_MixPlugins)
 	{
 		IMixPlugin *pPlugin = plug.pMixPlugin;
+		// Stop notifications also reach plugins which auto-suspended earlier.
+		if(pPlugin != nullptr) pPlugin->NotifySongPlaying(false);
 		if(pPlugin != nullptr && pPlugin->IsResumed())
 		{
-			pPlugin->NotifySongPlaying(false);
+			pPlugin->SetRenderEventTiming(false);
 			pPlugin->HardAllNotesOff();
 			pPlugin->Suspend();
 		}
