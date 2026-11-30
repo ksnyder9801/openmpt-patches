@@ -56,6 +56,28 @@ MPTM version history for cwtv-field in "IT" header (only for MPTM files!):
 
 #ifndef MODPLUG_NO_FILESAVE
 
+static Version GetITSaveVersion()
+{
+#ifdef MODPLUG_TRACKER
+	const auto &text = TrackerSettings::Instance().MiscSaveVersion.Get();
+	const auto parts = mpt::split(text, U_("."));
+	bool valid = !text.empty() && parts.size() <= 4;
+	for(const auto &part : parts)
+	{
+		if(part.empty() || part.size() > 2 || part.find_first_not_of(U_("0123456789abcdefABCDEF")) != mpt::ustring::npos)
+			valid = false;
+	}
+	if(valid)
+	{
+		const auto version = Version::Parse(text);
+		if(version)
+			return version;
+	}
+#endif
+	return Version::Current();
+}
+
+
 static bool AreNonDefaultTuningsUsed(const CSoundFile& sf)
 {
 	const INSTRUMENTINDEX numIns = sf.GetNumInstruments();
@@ -1564,7 +1586,7 @@ bool CSoundFile::SaveIT(std::ostream &f, const mpt::PathString &filename, bool c
 	} else
 	{
 		// IT
-		const uint32 mptVersion = Version::Current().GetRawVersion();
+		const uint32 mptVersion = GetITSaveVersion().GetRawVersion();
 		itHeader.cwtv = 0x5000 | static_cast<uint16>((mptVersion >> 16) & 0x0FFF); // format: txyy (t = tracker ID, x = version major, yy = version minor), e.g. 0x5117 (OpenMPT = 5, 117 = v1.17)
 		itHeader.cmwt = 0x0214;	// Common compatible tracker :)
 		// Hack from schism tracker:
@@ -2066,7 +2088,7 @@ bool CSoundFile::SaveIT(std::ostream &f, const mpt::PathString &filename, bool c
 	const mpt::IO::Offset MPTStartPos = mpt::IO::TellWrite(f);
 
 	srlztn::SsbWrite ssb(f);
-	ssb.BeginWrite("mptm", Version::Current().GetRawVersion());
+	ssb.BeginWrite("mptm", GetITSaveVersion().GetRawVersion());
 
 	if(GetTuneSpecificTunings().GetNumTunings() > 0 || AreNonDefaultTuningsUsed(*this))
 		ssb.WriteItem(int8(1), "UTF8Tuning");
@@ -2374,7 +2396,7 @@ void CSoundFile::SaveExtendedSongProperties(std::ostream &f) const
 		WriteModular(f, MagicBE("CWV."), m_dwCreatedWithVersion.GetRawVersion());
 	}
 
-	WriteModular(f, MagicBE("LSWV"), Version::Current().GetRawVersion());
+	WriteModular(f, MagicBE("LSWV"), ((GetType() & (MOD_TYPE_IT | MOD_TYPE_MPT)) ? GetITSaveVersion() : Version::Current()).GetRawVersion());
 	if(GetType() == MOD_TYPE_XM || m_nSamplePreAmp > 128)
 	{
 		WriteModular(f, MagicBE("SPA."), m_nSamplePreAmp);

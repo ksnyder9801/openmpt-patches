@@ -777,6 +777,7 @@ public:
 	CachedSetting<uint32> MiscITCompressionStereo; // Mask: bit0: IT, bit1: Compat IT, bit2: MPTM
 	CachedSetting<uint32> MiscITCompressionMono;   // Mask: bit0: IT, bit1: Compat IT, bit2: MPTM
 	CachedSetting<bool> MiscSaveChannelMuteStatus;
+	Setting<mpt::ustring> MiscSaveVersion; // IT/MPTM saved-with version, e.g. 1.32.01.00; empty uses the current version.
 	CachedSetting<bool> MiscAllowMultipleCommandsPerKey;
 	CachedSetting<bool> MiscDistinguishModifiers;
 	Setting<ProcessPriorityClass> MiscProcessPriorityClass;
