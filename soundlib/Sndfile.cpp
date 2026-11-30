@@ -1151,6 +1151,7 @@ PlayBehaviourSet CSoundFile::GetSupportedPlaybackBehaviour(MODTYPE type)
 	switch(type)
 	{
 	case MOD_TYPE_MPT:
+		playBehaviour.set(kExplicitNoteEndsPastNotes);
 		playBehaviour.set(kOPLFlexibleNoteOff);
 		playBehaviour.set(kOPLwithNNA);
 		playBehaviour.set(kOPLNoteOffOnNoteChange);

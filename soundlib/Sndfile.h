@@ -1029,6 +1029,7 @@ public:
 
 	// Channel Effects
 	void KeyOff(ModChannel &chn) const;
+	void PastNoteAction(CHANNELINDEX channel, uint8 action);
 	// Global Effects
 	void SetTempo(TEMPO param, bool setAsNonModcommand = false) { SetTempo(m_PlayState, param, setAsNonModcommand); }
 	void SetTempo(PlayState &playState, TEMPO param, bool setAsNonModcommand = false) const;

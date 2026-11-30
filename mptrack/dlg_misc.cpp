@@ -608,6 +608,7 @@ void CLegacyPlaybackSettingsDlg::OnFilterStringChanged()
 		switch(i)
 		{
 		case MSF_COMPATIBLE_PLAY: continue;
+		case kExplicitNoteEndsPastNotes: desc = _T("Explicit note off / cut / fade also affects past notes on the same channel"); break;
 
 		case kMPTOldSwingBehaviour: desc = _T("OpenMPT 1.17 compatible random variation behaviour for instruments"); break;
 		case kMIDICCBugEmulation: desc = _T("Plugin volume MIDI CC bug emulation"); break;
