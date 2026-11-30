@@ -22,6 +22,7 @@
 #include "mpt/io_file/fstream.hpp"
 #include "../common/mptStringBuffer.h"
 #include "../common/misc_util.h"
+#include <map>
 
 using namespace Vst;
 
@@ -310,6 +311,33 @@ BridgeWrapper::~BridgeWrapper()
 
 
 // Initialize and launch bridge
+namespace
+{
+
+struct BridgeInitCompletion
+{
+	LRESULT result = 0;
+	bool done = false;
+
+	// Windows can deliver a callback after the bridge exits. Look it up by
+	// token on the sending thread without retaining a pointer to a dead request.
+	static thread_local std::map<ULONG_PTR, BridgeInitCompletion *> pending;
+
+	static void CALLBACK Complete(HWND, UINT, ULONG_PTR token, LRESULT result)
+	{
+		if(auto it = pending.find(token); it != pending.end())
+		{
+			it->second->result = result;
+			it->second->done = true;
+		}
+	}
+};
+
+thread_local std::map<ULONG_PTR, BridgeInitCompletion *> BridgeInitCompletion::pending;
+
+}  // namespace
+
+
 bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGeneration, BridgeWrapper *sharedInstace)
 {
 	static uint32 plugId = 0;
@@ -447,13 +475,44 @@ bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGen
 	BridgeMessage initMsg;
 	initMsg.Init(pluginPath.ToWide().c_str(), MIXBUFFERSIZE, m_thisPluginID, ExceptionHandler::fullMemDump);
 
-	if(!SendToBridge(initMsg))
+	// Some plug-ins use COM in VSTPluginMain. Windows rejects outgoing COM
+	// calls in an input-synchronous SendMessage handler.
+	BridgeInitCompletion completion;
+	static thread_local ULONG_PTR nextToken = 0;
+	const ULONG_PTR token = ++nextToken;
+	BridgeInitCompletion::pending.emplace(token, &completion);
+	auto &messages = m_sharedMem->ipcMessages;
+	const int slot = CopyToSharedMemory(initMsg, messages);
+	if(slot < 0)
 	{
-		throw BridgeException(U_("Could not initialize plugin bridge, it probably crashed."));
-	} else if(initMsg.init.result != 1)
-	{
-		throw BridgeException(mpt::ToUnicode(initMsg.init.str));
+		BridgeInitCompletion::pending.erase(token);
+		throw BridgeException(U_("Could not reserve a plugin bridge initialization message."));
 	}
+	const bool submitted = SendMessageCallback(m_sharedMem->bridgeCommWindow,
+		WM_BRIDGE_MESSAGE_TO_BRIDGE, m_otherPluginID, slot, BridgeInitCompletion::Complete, token) != FALSE;
+	if(submitted)
+	{
+		const HANDLE process = m_otherProcess;
+		while(!completion.done && WaitForSingleObject(process, 0) == WAIT_TIMEOUT)
+		{
+			MsgWaitForMultipleObjects(1, &process, FALSE, 10, QS_SENDMESSAGE);
+			// Service bridge callbacks and completion, but leave posted UI
+			// commands queued until the wrapper is initialized.
+			MSG message;
+			PeekMessage(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+		}
+	}
+	BridgeInitCompletion::pending.erase(token);
+	if(!completion.done || completion.result != WM_BRIDGE_SUCCESS)
+	{
+		messages[slot].header.isUsed = false;
+		throw BridgeException(U_("Could not initialize plugin bridge, it probably crashed."));
+	}
+	messages[slot].CopyTo(initMsg);
+	if(initMsg.header.type != MsgHeader::init)
+		throw BridgeException(U_("Plugin raised an exception during bridge initialization."));
+	if(initMsg.init.result != 1)
+		throw BridgeException(mpt::ToUnicode(initMsg.init.str));
 
 	if(m_sharedMem->effect.flags & effFlagsCanReplacing)
 		m_sharedMem->effect.processReplacing = ProcessReplacing;
