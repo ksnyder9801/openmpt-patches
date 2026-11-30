@@ -783,6 +783,7 @@ public:
 	CachedSetting<bool> MiscFlushFileBuffersOnSave;
 	CachedSetting<bool> MiscCacheCompleteFileBeforeLoading;
 	Setting<bool> MiscUseSingleInstance;
+	CachedSetting<bool> MiscFilterPluginIdleUpdates;
 
 	// Sound Settings
 
