@@ -19,6 +19,10 @@
 #include "ExceptionHandler.h"
 #include "Mainfrm.h"
 #include "Moddoc.h"
+#include "plugins/VstStateCapture.h"
+#include "Mptrack.h"
+#include "ProgressDialog.h"
+#include "resource.h"
 #include "Reporting.h"
 #include "TrackerSettings.h"
 #include "VSTEditor.h"
@@ -35,6 +39,9 @@
 #include "../soundlib/plugins/PluginManager.h"
 #include "../soundlib/Sndfile.h"
 #include "mpt/string/utility.hpp"
+#include <stdexcept>
+#include <mutex>
+#include <map>
 
 namespace Vst
 {
@@ -46,6 +53,9 @@ OPENMPT_NAMESPACE_BEGIN
 
 static VstTimeInfo g_timeInfoFallback = {};
 static int32 g_shellPluginToLoad = 0;
+#ifdef MODPLUG_TRACKER
+static thread_local bool g_initializingPlugin = false;
+#endif
 
 #ifdef MPT_ALL_LOGGING
 #define VST_LOG
@@ -363,6 +373,32 @@ intptr_t VSTCALLBACK CVstPlugin::MasterCallBack(AEffect *effect, VstOpcodeToHost
 			sndFile = &pVstPlugin->GetSoundFile();
 	}
 
+	const bool initializing = g_initializingPlugin || (pVstPlugin && pVstPlugin->m_loadingState);
+	if(pVstPlugin && pVstPlugin->m_capturingState)
+	{
+		// Do not re-enter the plugin on the UI thread while its chunk is being built.
+		if(opcode == audioMasterIdle) return 0;
+		if(opcode == audioMasterAutomate || opcode == audioMasterUpdateDisplay)
+		{
+			std::lock_guard<std::mutex> lock(pVstPlugin->m_saveCallbacksMutex);
+			if(pVstPlugin->m_capturingState)
+			{
+				if(opcode == audioMasterAutomate)
+					pVstPlugin->m_saveAutomation.push_back(index);
+				else
+					pVstPlugin->m_saveUpdateDisplay = true;
+				return 0;
+			}
+		}
+	}
+	if(initializing)
+	{
+		// Do not walk partially published slot pointers or deliver MIDI/automation
+		// into another plugin while the song's initialization tasks are running.
+		if(opcode == audioMasterAutomate || opcode == audioMasterIdle || opcode == audioMasterProcessEvents
+		   || opcode == audioMasterGetPreviousPlug || opcode == audioMasterGetNextPlug) return 0;
+	}
+
 	switch(opcode)
 	{
 	// Called when plugin param is changed via gui
@@ -370,7 +406,7 @@ intptr_t VSTCALLBACK CVstPlugin::MasterCallBack(AEffect *effect, VstOpcodeToHost
 		// Strum Acoustic GS-1 and Strum Electric GS-1 send audioMasterAutomate during effOpen (WTF #1),
 		// but when sending back effCanBeAutomated, they just crash (WTF #2).
 		// As a consequence, just generally forbid this action while the plugin is not fully initialized yet.
-		if(pVstPlugin != nullptr && pVstPlugin->m_isInitialized && pVstPlugin->CanAutomateParameter(index))
+		if(pVstPlugin != nullptr && !pVstPlugin->m_loadingState && pVstPlugin->m_isInitialized && pVstPlugin->CanAutomateParameter(index))
 		{
 			// This parameter can be automated. Ugo Motion constantly sends automation callback events for parameters that cannot be automated...
 			pVstPlugin->AutomateParameter((PlugParamIndex)index);
@@ -390,6 +426,7 @@ intptr_t VSTCALLBACK CVstPlugin::MasterCallBack(AEffect *effect, VstOpcodeToHost
 
 	// Call application idle routine (this will call effEditIdle for all open editors too)
 	case audioMasterIdle:
+		if(!theApp.InGuiThread() || (pVstPlugin && pVstPlugin->m_loadingState)) return 0;
 		theApp.GetPluginManager()->OnIdle();
 		return 0;
 
@@ -974,27 +1011,39 @@ intptr_t CVstPlugin::VstFileSelector(bool destructor, VstFileSelect &fileSel)
 // CVstPlugin
 //
 
-CVstPlugin::CVstPlugin(bool maskCrashes, HMODULE hLibrary, VSTPluginLib &factory, SNDMIXPLUGIN &mixStruct, AEffect &effect, CSoundFile &sndFile)
+CVstPlugin::CVstPlugin(bool maskCrashes, HMODULE hLibrary, VSTPluginLib &factory, SNDMIXPLUGIN &mixStruct, AEffect &effect, CSoundFile &sndFile, bool deferOpen)
 	: IMidiPlugin(factory, sndFile, mixStruct)
 	, m_maskCrashes(maskCrashes)
 	, m_hLibrary(hLibrary)
 	, m_Effect(effect)
 	, m_nSampleRate(sndFile.GetSampleRate())
+	, m_isVst2(false)
+	, m_isInstrument(false)
 	, m_isInitialized(false)
 	, m_needIdle(false)
+	, m_positionChanged(false)
 	, timeInfo{}
 	, isBridged(IsBridged(effect))
 {
+	// Callbacks are protected from the first effOpen, not just effSetChunk.
+#ifdef MODPLUG_TRACKER
+	m_loadingState = g_initializingPlugin;
+#endif
 	// Open plugin and initialize data structures
-	Initialize();
-
-	m_isInitialized = true;
+	if(deferOpen)
+	{
+		MPT_ASSERT(isBridged);
+		PrepareInitialize();
+	} else
+	{
+		Initialize();
+	}
 }
 
 
-void CVstPlugin::Initialize()
+void CVstPlugin::PrepareInitialize()
 {
-	m_Ectx = { MPT_UFORMAT("VST Plugin: {}")(m_Factory.dllPath.ToUnicode()) };
+	m_Ectx = {MPT_UFORMAT("VST Plugin: {}")(m_Factory.dllPath.ToUnicode())};
 
 	// Store a pointer so we can get the CVstPlugin object from the basic VST effect object.
 	m_Effect.reservedForHost1 = this;
@@ -1003,11 +1052,19 @@ void CVstPlugin::Initialize()
 	// First try to let the plugin know the render parameters. (added in r6457, but I have no recollection of which plugins needed this!)
 	Dispatch(effSetSampleRate, 0, 0, nullptr, static_cast<float>(m_nSampleRate));
 	Dispatch(effSetBlockSize, 0, MIXBUFFERSIZE, nullptr, 0.0f);
+}
 
-	Dispatch(effOpen, 0, 0, nullptr, 0.0f);
+
+void CVstPlugin::Initialize(bool alreadyOpen)
+{
+	if(!alreadyOpen)
+	{
+		PrepareInitialize();
+		Dispatch(effOpen, 0, 0, nullptr, 0.0f);
+	}
 
 	// VST 2.0 plugins return 2 here, VST 2.4 plugins return 2400... Great!
-	m_isVst2 = Dispatch(effGetVstVersion, 0,0, nullptr, 0.0f) >= 2;
+	m_isVst2 = Dispatch(effGetVstVersion, 0, 0, nullptr, 0.0f) >= 2;
 	if(m_isVst2)
 	{
 		// Set VST speaker in/out setup to Stereo. Required for some plugins (e.g. Voxengo SPAN 2)
@@ -1020,17 +1077,17 @@ void CVstPlugin::Initialize()
 			// For now, only left and right speaker are used.
 			switch(i)
 			{
-			case 0:
-				sa.speakers[i].type = kSpeakerL;
-				mpt::String::WriteAutoBuf(sa.speakers[i].name) = "Left";
-				break;
-			case 1:
-				sa.speakers[i].type = kSpeakerR;
-				mpt::String::WriteAutoBuf(sa.speakers[i].name) = "Right";
-				break;
-			default:
-				sa.speakers[i].type = kSpeakerUndefined;
-				break;
+				case 0:
+					sa.speakers[i].type = kSpeakerL;
+					mpt::String::WriteAutoBuf(sa.speakers[i].name) = "Left";
+					break;
+				case 1:
+					sa.speakers[i].type = kSpeakerR;
+					mpt::String::WriteAutoBuf(sa.speakers[i].name) = "Right";
+					break;
+				default:
+					sa.speakers[i].type = kSpeakerUndefined;
+					break;
 			}
 		}
 
@@ -1055,9 +1112,9 @@ void CVstPlugin::Initialize()
 		Dispatch(effGetOutputProperties, 0, 0, &tempPinProperties, 0);
 
 		Dispatch(effConnectInput, 0, 1, nullptr, 0.0f);
-		if (m_Effect.numInputs > 1) Dispatch(effConnectInput, 1, 1, nullptr, 0.0f);
+		if(m_Effect.numInputs > 1) Dispatch(effConnectInput, 1, 1, nullptr, 0.0f);
 		Dispatch(effConnectOutput, 0, 1, nullptr, 0.0f);
-		if (m_Effect.numOutputs > 1) Dispatch(effConnectOutput, 1, 1, nullptr, 0.0f);
+		if(m_Effect.numOutputs > 1) Dispatch(effConnectOutput, 1, 1, nullptr, 0.0f);
 		// Disable all inputs and outputs beyond stereo left and right:
 		for(int32 i = 2; i < m_Effect.numInputs; i++)
 			Dispatch(effConnectInput, i, 0, nullptr, 0.0f);
@@ -1091,13 +1148,14 @@ void CVstPlugin::Initialize()
 	// Also apply this fix for Korg's M1 plugin, as this will fixes older versions of said plugin, newer versions don't require the fix.
 	// EZDrummer / Superior Drummer won't load their samples until playback has started.
 	if(GetUID() == FourCC("KLWV")      // Wavestation
-		|| GetUID() == FourCC("KLM1")  // M1
-		|| GetUID() == FourCC("dfhe")  // EZDrummer
-		|| GetUID() == FourCC("dfh2")) // Superior Drummer
+	   || GetUID() == FourCC("KLM1")   // M1
+	   || GetUID() == FourCC("dfhe")   // EZDrummer
+	   || GetUID() == FourCC("dfh2"))  // Superior Drummer
 	{
 		Resume();
 		Suspend();
 	}
+	m_isInitialized = true;
 }
 
 
@@ -1142,6 +1200,9 @@ CVstPlugin::~CVstPlugin()
 
 void CVstPlugin::Idle()
 {
+#ifdef MODPLUG_TRACKER
+	if(m_loadingState || m_capturingState) return;
+#endif
 	if(m_needIdle)
 	{
 		if(!(Dispatch(effIdle, 0, 0, nullptr, 0.0f)))
@@ -1726,6 +1787,224 @@ void CVstPlugin::HardAllNotesOff()
 
 void CVstPlugin::SaveAllParameters()
 {
+#ifdef MODPLUG_TRACKER
+	if(m_capturingState) throw std::runtime_error("Reentrant plugin state capture");
+#endif
+	if(!isBridged)
+	{
+		SaveAllParametersImpl();
+		return;
+	}
+	const auto reportFailure = [this]()
+	{
+		m_SndFile.AddToLog(LogWarning, MPT_UFORMAT("Plugin {}: The bridge failed. Saving retains the previously captured plugin state; changes since that capture could not be saved.")(m_Factory.libraryName));
+	};
+	if(BridgeWrapper::HasFailed(m_Effect))
+	{
+		reportFailure();
+		return;
+	}
+	if(!m_pMixStruct) return;
+	VstStateCapture capture(m_pMixStruct->pluginData, m_pMixStruct->defaultProgram);
+	SaveAllParametersImpl();
+	if(BridgeWrapper::HasFailed(m_Effect))
+	{
+		reportFailure();
+	} else if(!m_pMixStruct->pluginData.empty())
+	{
+		capture.Commit();
+	}
+}
+
+#ifdef MODPLUG_TRACKER
+void CVstPlugin::FinishStateCapture()
+{
+	std::vector<int32> automation;
+	bool updateDisplay;
+	{
+		std::lock_guard<std::mutex> lock(m_saveCallbacksMutex);
+		m_capturingState = false;
+		automation.swap(m_saveAutomation);
+		updateDisplay = std::exchange(m_saveUpdateDisplay, false);
+	}
+	for(const auto param : automation)
+		MasterCallBack(&m_Effect, audioMasterAutomate, param, 0, nullptr, 0);
+	if(updateDisplay) MasterCallBack(&m_Effect, audioMasterUpdateDisplay, 0, 0, nullptr, 0);
+}
+
+bool CVstPlugin::SaveAllParametersParallel(CSoundFile &sndFile)
+{
+	const auto bridgeLimit = std::min<uint32>(TrackerSettings::Instance().bridgeInitializationConcurrency, 16);
+	if(!theApp.InGuiThread() || !bridgeLimit
+	   || !CMainFrame::GetMainFrame() || CMainFrame::GetMainFrame()->IsPlaying()) return false;
+	struct BridgeTask
+	{
+		CVstPlugin *plugin;
+		std::unique_ptr<BridgeWrapper::LoadingRequest> request;
+		bool preset = false, started = false, finished = false;
+	};
+	std::vector<BridgeTask> bridges;
+	bridges.reserve(MAX_MIXPLUGINS);
+	for(auto &slot : sndFile.m_MixPlugins)
+	{
+		auto *plugin = dynamic_cast<CVstPlugin *>(slot.pMixPlugin);
+		if(slot.IsValidPlugin() && plugin && plugin->isBridged && plugin->ProgramsAreChunks()
+		   && !BridgeWrapper::ConcurrencyFallbackReason(plugin->m_Effect))
+		{
+			if(plugin->m_capturingState) throw std::runtime_error("Reentrant parallel plugin state capture");
+			bridges.push_back({plugin});
+		}
+	}
+	if(bridges.empty()) return false;
+	// Repaint the tracker while waiting, without dispatching queued edits, timers,
+	// playback, or document-close commands against the live song. Plugin editors
+	// are excluded: painting one can call back into its capturing instance.
+	std::vector<HWND> editors;
+	for(auto &slot : sndFile.m_MixPlugins)
+		if(slot.pMixPlugin && slot.pMixPlugin->GetEditor())
+			editors.push_back(slot.pMixPlugin->GetEditor()->GetSafeHwnd());
+	const auto servicePaint = [&editors]()
+	{
+		const auto frame = CMainFrame::GetMainFrame()->GetSafeHwnd();
+		::UpdateWindow(frame);
+		EnumChildWindows(frame, [](HWND window, LPARAM context) -> BOOL
+		{
+			const auto &excluded = *reinterpret_cast<const std::vector<HWND> *>(context);
+			for(const auto editor : excluded)
+				if(window == editor || IsChild(editor, window)) return TRUE;
+			::UpdateWindow(window);
+			return TRUE;
+		}, reinterpret_cast<LPARAM>(&editors));
+	};
+	std::exception_ptr failure;
+	const auto reportCaptureFailure = [&](const BridgeTask &task)
+	{
+		try
+		{
+			sndFile.AddToLog(LogWarning, MPT_UFORMAT("Plugin {}: Bridge state capture failed. Saving retains the previously captured plugin state.")(task.plugin->m_Factory.libraryName));
+		} catch(...)
+		{
+			if(!failure) failure = std::current_exception();
+		}
+	};
+	const auto pollBridges = [&]()
+	{
+		size_t active = 0;
+		for(auto &task : bridges)
+		{
+			if(!task.request) continue;
+			try
+			{
+				if(!task.request->Poll())
+				{
+					++active;
+					continue;
+				}
+				std::vector<std::byte> data;
+				const bool haveChunk = task.request->CopyChunk(data);
+				task.request.reset();
+				if(!haveChunk && !task.preset)
+				{
+					task.preset = true;
+					task.request = BridgeWrapper::BeginGetChunk(task.plugin->m_Effect, 1);
+					++active;
+					continue;
+				}
+				auto &slot = *task.plugin->m_pMixStruct;
+				if(haveChunk)
+				{
+					const auto program = task.preset ? -1 : task.plugin->GetCurrentProgram();
+					if(BridgeWrapper::HasFailed(task.plugin->m_Effect)) throw BridgeWrapper::BridgeException();
+					slot.pluginData = std::move(data);
+					slot.defaultProgram = program;
+				} else
+				{
+					VstStateCapture capture(slot.pluginData, slot.defaultProgram);
+					slot.defaultProgram = -1;
+					task.plugin->IMixPlugin::SaveAllParameters();
+					if(BridgeWrapper::HasFailed(task.plugin->m_Effect)) throw BridgeWrapper::BridgeException();
+					if(!slot.pluginData.empty()) capture.Commit();
+				}
+			} catch(const BridgeWrapper::BridgeException &)
+			{
+				task.request.reset();
+				reportCaptureFailure(task);
+			} catch(...)
+			{
+				task.request.reset();
+				if(!failure) failure = std::current_exception();
+			}
+			task.finished = true;
+		}
+		if(!failure)
+			for(auto &task : bridges)
+			{
+				if(active >= bridgeLimit) break;
+				if(task.started || task.finished) continue;
+				task.started = true;
+				task.plugin->m_capturingState = true;
+				try
+				{
+					task.request = BridgeWrapper::BeginGetChunk(task.plugin->m_Effect, 0);
+					++active;
+				} catch(const BridgeWrapper::BridgeException &)
+				{
+					task.finished = true;
+					reportCaptureFailure(task);
+				} catch(...)
+				{
+					task.finished = true;
+					if(!failure) failure = std::current_exception();
+					break;
+				}
+			}
+		return active;
+	};
+	try
+	{
+		pollBridges();
+		// UI-only plugins retain their original path; async captures are running.
+		for(auto &slot : sndFile.m_MixPlugins)
+			if(slot.IsValidPlugin() && slot.pMixPlugin
+			   && std::none_of(bridges.begin(), bridges.end(), [&](const BridgeTask &task)
+			{ return task.plugin == slot.pMixPlugin; }))
+				slot.pMixPlugin->SaveAllParameters();
+	} catch(...)
+	{
+		failure = std::current_exception();
+	}
+	// Never abandon a live request or release its mapping on an error. Only sent
+	// callbacks and tracker repaint are serviced; queued edits/timers stay blocked.
+	while(pollBridges())
+	{
+		MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_SENDMESSAGE);
+		MSG message;
+		PeekMessage(&message, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+		if(!failure) try
+			{
+				servicePaint();
+			} catch(...)
+			{
+				failure = std::current_exception();
+			}
+	}
+	for(auto &task : bridges)
+		if(task.started)
+			try
+			{
+				task.plugin->FinishStateCapture();
+			} catch(...)
+			{
+				if(!failure) failure = std::current_exception();
+			}
+	if(failure) std::rethrow_exception(failure);
+	return true;
+}
+#endif
+
+
+void CVstPlugin::SaveAllParametersImpl()
+{
 	if(m_pMixStruct == nullptr)
 	{
 		return;
@@ -1739,7 +2018,7 @@ void CVstPlugin::SaveAllParameters()
 		// Try to get whole bank
 		intptr_t byteSize = Dispatch(effGetChunk, 0, 0, &p, 0);
 
-		if (!p)
+		if(!p)
 		{
 			// Getting bank failed, try to get just preset
 			byteSize = Dispatch(effGetChunk, 1, 0, &p, 0);
@@ -1748,14 +2027,14 @@ void CVstPlugin::SaveAllParameters()
 			// We managed to get the bank, now we need to remember which program we're on.
 			m_pMixStruct->defaultProgram = GetCurrentProgram();
 		}
-		if (p != nullptr)
+		if(p != nullptr)
 		{
 			LimitMax(byteSize, Util::MaxValueOfType(byteSize) - 4);
 			try
 			{
 				m_pMixStruct->pluginData.resize(byteSize + 4);
 				auto data = m_pMixStruct->pluginData.data();
-				memcpy(data, "fEvN", 4);	// 'NvEf', return value of deprecated effIdentify call
+				memcpy(data, "fEvN", 4);  // 'NvEf', return value of deprecated effIdentify call
 				memcpy(data + 4, p, byteSize);
 				return;
 			} catch(mpt::out_of_memory e)
@@ -1767,6 +2046,431 @@ void CVstPlugin::SaveAllParameters()
 	// This plugin doesn't support chunks: save parameters
 	IMixPlugin::SaveAllParameters();
 }
+
+
+#ifdef MODPLUG_TRACKER
+// A modal loop keeps painting and servicing Windows messages without allowing the
+// user to edit or close the song during initialization.
+class PluginRestoreDialog final : public CProgressDialog
+{
+	enum class Stage
+	{
+		Waiting,
+		Creating,
+		Restoring,
+		Finished,
+		Failed
+	};
+	struct Task
+	{
+		SNDMIXPLUGIN *slot;
+		VSTPluginLib *factory;
+		std::unique_ptr<CVstPlugin> plugin;
+		CVstPlugin::LoadResult loaded;
+		Stage stage = Stage::Waiting;
+		mpt::PathString initializationLibrary;
+		bool asyncBridge = false;
+		std::unique_ptr<BridgeWrapper::LoadingInstance> bridge;
+		std::unique_ptr<BridgeWrapper::LoadingRequest> open;
+		std::unique_ptr<BridgeWrapper::LoadingRequest> chunk;
+		bool bank = false;
+	};
+	CSoundFile &m_sndFile;
+	std::vector<Task> m_tasks;
+	std::exception_ptr m_exception;
+	size_t m_completed = 0;
+	size_t m_nextSync = 0;
+	Task *m_currentSync = nullptr;
+	bool m_syncRunning = false, m_syncFinished = false;
+	CStatic m_loadingStatus;
+	CListBox m_libraryStatus;
+	std::vector<mpt::ustring> m_libraryLines;
+	bool m_started = false, m_launchFinished = false, m_finalized = false;
+	bool m_bridgePolling = false;
+	size_t m_bridgeLimit = 0;
+public:
+	explicit PluginRestoreDialog(CSoundFile &sndFile)
+		: CProgressDialog{CMainFrame::GetMainFrame()}
+		, m_sndFile(sndFile)
+	{
+		m_tasks.reserve(MAX_MIXPLUGINS);
+		m_bridgeLimit = std::min<uint32>(TrackerSettings::Instance().bridgeInitializationConcurrency, 16);
+		auto *manager = theApp.GetPluginManager();
+		for(auto &slot : sndFile.m_MixPlugins)
+		{
+			if(!slot.IsValidPlugin()) continue;
+			auto *factory = manager->FindPlugin(slot);
+			m_tasks.push_back({&slot, factory});
+			auto &task = m_tasks.back();
+			task.asyncBridge = m_bridgeLimit && !slot.pMixPlugin && factory && !factory->Create
+							&& (factory->useBridge || TrackerSettings::Instance().bridgeAllPlugins)
+							&& factory->modernBridge && !factory->shareBridgeInstance && !factory->shellPluginID
+							&& factory->category != PluginCategory::Shell;
+			// Separate bridges keep creation, effOpen, restore and editors on their own
+			// GUI thread, including recognized Shell2VST adapters.
+			if(factory) task.initializationLibrary = factory->dllPath;
+		}
+	}
+	bool HasTasks() const { return !m_tasks.empty(); }
+	void InitializeSynchronously()
+	{
+		for(auto &task : m_tasks)
+		{
+			if(!task.slot->pMixPlugin) CreateMixPluginProc(*task.slot, m_sndFile);
+			if(task.slot->pMixPlugin) task.slot->pMixPlugin->RestoreAllParameters(task.slot->defaultProgram);
+		}
+	}
+	void Run() override
+	{
+		if(m_started) return;
+		m_started = true;
+		SetTitle(_T("Initializing plugins"));
+		SetRange(0, m_tasks.size());
+		UpdateProgress();
+		GetDlgItem(IDCANCEL)->EnableWindow(FALSE);
+		if(auto menu = GetSystemMenu(FALSE)) menu->EnableMenuItem(SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+		try
+		{
+			if(!SetTimer(1, 25, nullptr)) throw std::runtime_error("Cannot create plugin initialization timer");
+		} catch(...)
+		{
+			m_exception = std::current_exception();
+			EndDialog(IDCANCEL);
+			return;
+		}
+		// Return to the modal loop. Each tick starts bridge requests before UI-only
+		// work and keeps the loading progress dialog responsive between transactions.
+		m_launchFinished = true;
+		CheckCompletion();
+	}
+	void RethrowException() const
+	{
+		if(m_exception) std::rethrow_exception(m_exception);
+	}
+protected:
+	BOOL OnInitDialog() override
+	{
+		const BOOL result = CProgressDialog::OnInitDialog();
+		const auto rect = [this](int x, int y, int width, int height)
+		{
+			CRect r{x, y, x + width, y + height};
+			MapDialogRect(r);
+			return r;
+		};
+		CRect outer, client;
+		GetWindowRect(outer);
+		GetClientRect(client);
+		const auto size = rect(0, 0, 360, 205);
+		SetWindowPos(nullptr, 0, 0, size.Width() + outer.Width() - client.Width(), size.Height() + outer.Height() - client.Height(), SWP_NOMOVE | SWP_NOZORDER);
+		GetDlgItem(IDC_TEXT1)->MoveWindow(rect(6, 6, 348, 10));
+		GetDlgItem(IDC_PROGRESS1)->MoveWindow(rect(6, 19, 348, 12));
+		m_loadingStatus.Create(_T(""), WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS, rect(6, 38, 348, 12), this);
+		m_libraryStatus.Create(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOINTEGRALHEIGHT | LBS_NOSEL, rect(6, 56, 348, 123), this, 0);
+		m_loadingStatus.SetFont(GetFont());
+		m_libraryStatus.SetFont(GetFont());
+		GetDlgItem(IDCANCEL)->MoveWindow(rect(155, 185, 50, 14));
+		CenterWindow();
+		return result;
+	}
+	static mpt::ustring LibraryName(const Task &task)
+	{
+		if(task.factory && task.factory->Create) return task.factory->libraryName.ToUnicode();
+		if(task.factory && !task.factory->dllPath.empty()) return task.factory->dllPath.GetFilename().ToUnicode();
+		return task.slot->GetLibraryName();
+	}
+	void RunNextSynchronous()
+	{
+		if(m_syncRunning || m_syncFinished || m_finalized || m_bridgePolling) return;
+		if(m_exception)
+		{
+			m_syncFinished = true;
+			return;
+		}
+		// Entry-point initialization can synchronously call back into the host.
+		// Advance active bridges through creation and host setup to async restore
+		// before a UI-only plugin can block those callbacks. Only the bounded active
+		// batch gates UI work, not still-queued instances.
+		for(const auto &pending : m_tasks)
+			if(pending.bridge || pending.open) return;
+		while(m_nextSync < m_tasks.size() && m_tasks[m_nextSync].asyncBridge)
+			++m_nextSync;
+		if(m_nextSync == m_tasks.size())
+		{
+			m_syncFinished = true;
+			return;
+		}
+		auto &task = m_tasks[m_nextSync++];
+		m_syncRunning = true;
+		m_currentSync = &task;
+		try
+		{
+			const int slot = static_cast<int>(task.slot - &m_sndFile.m_MixPlugins[0]);
+			const int id = task.factory ? task.factory->pluginId2 : 0;
+			task.stage = Stage::Creating;
+			UpdateProgress();
+			UpdateWindow();
+			{
+				if(!task.slot->pMixPlugin) CreateMixPluginProc(*task.slot, m_sndFile);
+			}
+			task.stage = Stage::Restoring;
+			UpdateProgress();
+			UpdateWindow();
+			{
+				if(task.slot->pMixPlugin) task.slot->pMixPlugin->RestoreAllParameters(task.slot->defaultProgram);
+			}
+			task.stage = Stage::Finished;
+		} catch(...)
+		{
+			task.stage = Stage::Failed;
+			if(!m_exception) m_exception = std::current_exception();
+		}
+		++m_completed;
+		m_currentSync = nullptr;
+		m_syncRunning = false;
+		// One UI-only task per timer tick. Nested plugin message loops may collect
+		// async completions, but must never start another synchronous plugin here.
+		UpdateProgress();
+	}
+	void PollBridges()
+	{
+		// Synchronous metadata calls may pump sent messages and nested timers. Never
+		// enter this state machine twice, nor start UI-only work inside a bridge phase.
+		if(m_bridgePolling || m_syncRunning || m_finalized) return;
+		m_bridgePolling = true;
+		for(auto &task : m_tasks)
+		{
+			if(!task.asyncBridge || (!task.bridge && !task.open && !task.chunk)) continue;
+			try
+			{
+				if(task.bridge)
+				{
+					if(!task.bridge->Poll()) continue;
+					task.loaded.effect = task.bridge->TakeEffect();
+					task.bridge.reset();
+					if(!IsValidPlugin(task.loaded.effect))
+						throw std::runtime_error("Bridge returned an invalid VST effect");
+					task.loaded.magic = task.loaded.effect->magic;
+					task.loaded.uniqueID = task.loaded.effect->uniqueID;
+					const bool mask = TrackerSettings::Instance().BrokenPluginsWorkaroundVSTMaskAllCrashes;
+					// Host construction remains on the GUI thread. Mark callbacks as loading
+					// until all instances have been restored and published together.
+					g_initializingPlugin = true;
+					try
+					{
+						task.plugin = std::make_unique<CVstPlugin>(mask, nullptr, *task.factory, *task.slot, *task.loaded.effect, m_sndFile, true);
+					} catch(...)
+					{
+						g_initializingPlugin = false;
+						throw;
+					}
+					g_initializingPlugin = false;
+					task.open = BridgeWrapper::BeginOpen(*task.loaded.effect);
+					continue;
+				} else if(task.open)
+				{
+					if(!task.open->Poll()) continue;
+					task.open.reset();
+					task.plugin->Initialize(true);
+					task.stage = Stage::Restoring;
+					const auto &data = task.slot->pluginData;
+					if(data.size() > 4 && !memcmp(data.data(), "fEvN", 4))
+					{
+						task.bank = task.slot->defaultProgram >= 0 && task.slot->defaultProgram < task.loaded.effect->numPrograms;
+						if(!task.bank) task.plugin->BeginSetProgram(-1);
+						if(data.size() - 4 > std::numeric_limits<uint32>::max()) throw std::runtime_error("Plugin state is too large");
+						task.chunk = BridgeWrapper::BeginChunk(*task.loaded.effect, task.bank ? 0 : 1, data.data() + 4, static_cast<uint32>(data.size() - 4));
+						continue;
+					}
+					task.plugin->RestoreAllParameters(task.slot->defaultProgram);
+				} else
+				{
+					if(!task.chunk->Poll()) continue;
+					task.chunk.reset();
+					if(task.bank)
+						task.plugin->SetCurrentProgram(task.slot->defaultProgram);
+					else
+						task.plugin->EndSetProgram();
+				}
+				task.stage = Stage::Finished;
+				++m_completed;
+			} catch(...)
+			{
+				// Poll only throws after the remote call has completed or its process has
+				// exited. Other in-flight requests keep draining before the dialog closes.
+				task.chunk.reset();
+				task.open.reset();
+				task.bridge.reset();
+				if(!task.plugin && task.loaded.effect)
+				{
+					task.loaded.effect->dispatcher(task.loaded.effect, effClose, 0, 0, nullptr, 0);
+					task.loaded.effect = nullptr;
+				}
+				task.stage = Stage::Failed;
+				if(!m_exception) m_exception = std::current_exception();
+				++m_completed;
+			}
+		}
+		size_t active = 0;
+		for(const auto &task : m_tasks)
+			active += task.bridge != nullptr || task.open != nullptr || task.chunk != nullptr;
+		if(!m_exception)
+		{
+			for(auto &task : m_tasks)
+			{
+				if(active >= m_bridgeLimit) break;
+				if(!task.asyncBridge || task.stage != Stage::Waiting) continue;
+				try
+				{
+					task.bridge = BridgeWrapper::BeginLoading(*task.factory);
+					task.stage = Stage::Creating;
+					++active;
+				} catch(...)
+				{
+					task.stage = Stage::Failed;
+					++m_completed;
+					m_exception = std::current_exception();
+					break;
+				}
+			}
+		} else
+		{
+			for(auto &task : m_tasks)
+				if(task.asyncBridge && task.stage == Stage::Waiting)
+				{
+					task.stage = Stage::Failed;
+					++m_completed;
+				}
+		}
+		m_bridgePolling = false;
+	}
+	void UpdateProgress()
+	{
+		SetText(MPT_CFORMAT("Initializing plugins... ({} remaining)")(m_tasks.size() - m_completed));
+		SetProgress(m_completed);
+		struct Counts
+		{
+			mpt::ustring name;
+			size_t total = 0, finished = 0, running = 0;
+			bool ui = false;
+		};
+		std::map<mpt::ustring, Counts> libraries;
+		std::vector<mpt::ustring> loading;
+		const auto addLoading = [&loading](const Task &task)
+		{
+			auto name = LibraryName(task);
+			if(task.asyncBridge)
+				name += U_(" (bridge)");
+			else
+				name += U_(" (UI)");
+			if(std::find(loading.begin(), loading.end(), name) == loading.end()) loading.push_back(std::move(name));
+		};
+		if(m_currentSync) addLoading(*m_currentSync);
+		for(const auto &task : m_tasks)
+		{
+			auto &count = libraries[task.factory && !task.factory->Create && !task.initializationLibrary.empty() ? mpt::ToLowerCaseAscii(task.initializationLibrary.ToUnicode()) : LibraryName(task)];
+			count.name = LibraryName(task);
+			++count.total;
+			count.ui |= !task.asyncBridge;
+			const auto stage = task.stage;
+			const bool finished = stage == Stage::Finished || stage == Stage::Failed;
+			const bool running = stage == Stage::Creating || stage == Stage::Restoring;
+			count.finished += finished;
+			count.running += running;
+			if(running) addLoading(task);
+		}
+		mpt::ustring current;
+		for(const auto &name : loading)
+		{
+			if(!current.empty()) current += U_(", ");
+			current += name;
+		}
+		m_loadingStatus.SetWindowText(mpt::ToCString(current.empty() ? U_("Waiting for plugins...") : U_("Currently loading ") + current));
+		std::vector<mpt::ustring> lines;
+		for(const auto &[key, count] : libraries)
+		{
+			MPT_UNREFERENCED_PARAMETER(key);
+			lines.push_back(MPT_UFORMAT("{}{}: {} ({} of {})")(count.name, count.ui ? U_(" (UI)") : U_(""), count.finished == count.total ? U_("done") : count.running ? U_("loading")
+																																									   : U_("waiting"),
+															   count.finished, count.total));
+		}
+		if(lines != m_libraryLines)
+		{
+			const int top = m_libraryStatus.GetTopIndex();
+			m_libraryStatus.SetRedraw(FALSE);
+			m_libraryStatus.ResetContent();
+			for(const auto &line : lines)
+				m_libraryStatus.AddString(mpt::ToCString(line));
+			if(top >= 0) m_libraryStatus.SetTopIndex(top);
+			m_libraryStatus.SetRedraw(TRUE);
+			m_libraryStatus.Invalidate(FALSE);
+			m_libraryLines = std::move(lines);
+		}
+	}
+	void CheckCompletion()
+	{
+		if(m_finalized || m_bridgePolling) return;
+		bool pending = false;
+		UpdateProgress();
+		for(const auto &task : m_tasks)
+			if(task.asyncBridge && task.stage != Stage::Finished && task.stage != Stage::Failed) pending = true;
+		if(pending || !m_syncFinished || m_syncRunning) return;
+		m_finalized = true;
+		KillTimer(1);
+		// Publish only after all bridge requests finish, keeping slot pointers, instance lists
+		// and shared factory metadata exclusively on the loading/UI thread.
+		if(!m_exception)
+		{
+			try
+			{
+				for(auto &task : m_tasks)
+					if(task.plugin)
+					{
+						if(task.asyncBridge) CVstPlugin::GetPluginMetadata(TrackerSettings::Instance().BrokenPluginsWorkaroundVSTMaskAllCrashes, task.loaded, *task.factory);
+						task.plugin->m_loadingState = false;
+						theApp.GetPluginManager()->PublishInitializedPlugin(*task.slot, *task.plugin, task.loaded.magic, task.loaded.uniqueID);
+						task.plugin.release();
+					}
+			} catch(...)
+			{
+				m_exception = std::current_exception();
+			}
+		}
+		EndDialog(m_exception ? IDCANCEL : IDOK);
+	}
+	void OnCancel() override {}
+	void OnOK() override {}
+	BOOL PreTranslateMessage(MSG *message) override
+	{
+		if(message->message >= WM_KEYFIRST && message->message <= WM_KEYLAST) return TRUE;
+		return CDialog::PreTranslateMessage(message);
+	}
+	LRESULT WindowProc(UINT message, WPARAM wParam, LPARAM lParam) override
+	{
+		if(message == WM_TIMER && wParam == 1)
+		{
+			if(m_launchFinished && !m_finalized)
+			{
+				CheckCompletion();
+				PollBridges();
+				RunNextSynchronous();
+				CheckCompletion();
+			}
+			return 0;
+		}
+		return CProgressDialog::WindowProc(message, wParam, lParam);
+	}
+};
+
+void CVstPlugin::InitializePluginsOnLoad(CSoundFile &sndFile)
+{
+	PluginRestoreDialog dialog{sndFile};
+	if(!dialog.HasTasks() || !theApp.InGuiThread())
+		dialog.InitializeSynchronously();
+	else if(dialog.DoModal() == -1)
+		dialog.InitializeSynchronously();
+	dialog.RethrowException();
+}
+#endif  // MODPLUG_TRACKER
 
 
 void CVstPlugin::RestoreAllParameters(int32 program)

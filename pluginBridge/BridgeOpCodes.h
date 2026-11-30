@@ -37,6 +37,9 @@ enum VendorSpecificOpCodes : int32
 	kEndGetProgram,
 	// Call the VSTPluginMain entry point again (for shell plugins)
 	kCallVSTPluginMain,
+	// Leave the next private opcode reserved for compatibility with existing builds.
+	// opt=1 begins display deferral; opt=0 ends it and returns whether updates occurred.
+	kDeferLoadingDisplayUpdates = kCallVSTPluginMain + 2,
 
 	// Constant for identifying our vendor-specific opcodes
 	kVendorOpenMPT = Vst::FourCC("OMPT"),

@@ -178,6 +178,10 @@ public:
 	std::vector<VSTPluginLib *> AddPlugin(const mpt::PathString &dllPath, bool maskCrashes, bool fromCache = true, bool *fileFound = nullptr, uint32 shellPluginID = 0);
 	bool RemovePlugin(VSTPluginLib *);
 	bool CreateMixPlugin(SNDMIXPLUGIN &, CSoundFile &);
+	VSTPluginLib *FindPlugin(const SNDMIXPLUGIN &) const;
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	void PublishInitializedPlugin(SNDMIXPLUGIN &, IMixPlugin &, int32 magic, int32 uniqueID);
+#endif
 	void OnIdle();
 	static void ReportPlugException(const mpt::ustring &msg);
 

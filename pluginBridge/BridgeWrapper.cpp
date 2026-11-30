@@ -12,6 +12,7 @@
 
 #ifdef MPT_WITH_VST
 #include "BridgeWrapper.h"
+#include <map>
 #include "../soundlib/plugins/PluginManager.h"
 #include "../mptrack/Mainfrm.h"
 #include "../mptrack/Mptrack.h"
@@ -268,6 +269,8 @@ AEffect *BridgeWrapper::Create(const VSTPluginLib &plugin, bool forceLegacy)
 				BridgeWrapper *instance = FromIntPtr<BridgeWrapper>(vstPlug->Dispatch(effVendorSpecific, kVendorOpenMPT, kGetWrapperPointer, nullptr, 0.0f));
 				if(wantedGeneration == instance->m_Generation)
 				{
+					// Sharing can be enabled after the first instance was loaded.
+					instance->m_sharedInstance.store(true);
 					sharedInstance = instance;
 					break;
 				}
@@ -280,6 +283,8 @@ AEffect *BridgeWrapper::Create(const VSTPluginLib &plugin, bool forceLegacy)
 	{
 		if(wrapper != nullptr && wrapper->Init(plugin.dllPath, wantedGeneration, sharedInstance) && wrapper->m_queueMem.Good())
 		{
+			// Reserve the shared-process policy even for its first instance.
+			wrapper->m_sharedInstance.store(plugin.shareBridgeInstance);
 			return &wrapper->m_sharedMem->effect;
 		}
 		delete wrapper;
@@ -304,13 +309,42 @@ BridgeWrapper::BridgeWrapper()
 
 BridgeWrapper::~BridgeWrapper()
 {
+	m_plugins[m_thisPluginID] = nullptr;
 	if(m_instanceCount == 1)
 		DestroyWindow(m_communicationWindow);
 }
 
 
+const char *BridgeWrapper::ConcurrencyFallbackReason(const AEffect &effect)
+{
+	const auto *wrapper = static_cast<const BridgeWrapper *>(effect.object);
+	if(!wrapper) return "Bridge unavailable";
+	if(wrapper->m_Generation != Generation::Modern) return "Legacy bridge";
+	if(wrapper->m_sharedInstance.load()) return "Shared bridge process";
+	if(HasFailed(effect)) return "Bridge audio failed";
+	return nullptr;
+}
+
+
+bool BridgeWrapper::HasFailed(const AEffect &effect)
+{
+	auto *wrapper = static_cast<BridgeWrapper *>(effect.object);
+	return !wrapper || wrapper->HasFailed();
+}
+
+
+bool BridgeWrapper::HasFailed()
+{
+	// A caught audio exception can leave the process alive but unusable. Process
+	// death must also be detected before GUI calls, even without another block.
+	if(!m_failed.load() && WaitForSingleObject(m_otherProcess, 0) != WAIT_TIMEOUT)
+		m_failed.store(true);
+	return m_failed.load();
+}
+
+
 // Initialize and launch bridge
-bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGeneration, BridgeWrapper *sharedInstace)
+bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGeneration, BridgeWrapper *sharedInstace, bool launchOnly)
 {
 	static uint32 plugId = 0;
 	plugId++;
@@ -436,11 +470,14 @@ bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGen
 	m_sigAutomation.Create(true);
 
 	m_sharedMem->hostCommWindow = m_communicationWindow;
+	if(launchOnly) return true;
 
 	const HANDLE objects[] = {m_sigBridgeReady, m_otherProcess};
-	if(WaitForMultipleObjects(mpt::saturate_cast<DWORD>(std::size(objects)), objects, FALSE, 10000) != WAIT_OBJECT_0)
 	{
-		throw BridgeException(U_("Could not connect to plugin bridge, it probably crashed."));
+		if(WaitForMultipleObjects(mpt::saturate_cast<DWORD>(std::size(objects)), objects, FALSE, 10000) != WAIT_OBJECT_0)
+		{
+			throw BridgeException(U_("Could not connect to plugin bridge, it probably crashed."));
+		}
 	}
 	m_otherPluginID = m_sharedMem->bridgePluginID;
 
@@ -455,23 +492,253 @@ bool BridgeWrapper::Init(const mpt::PathString &pluginPath, Generation bridgeGen
 		throw BridgeException(mpt::ToUnicode(initMsg.init.str));
 	}
 
+	FinishInit();
+	return true;
+}
+
+void BridgeWrapper::FinishInit()
+{
 	if(m_sharedMem->effect.flags & effFlagsCanReplacing)
 		m_sharedMem->effect.processReplacing = ProcessReplacing;
 	if(m_sharedMem->effect.flags & effFlagsCanDoubleReplacing)
 		m_sharedMem->effect.processDoubleReplacing = ProcessDoubleReplacing;
+}
+
+std::map<DWORD_PTR, BridgeWrapper::LoadingRequest *> BridgeWrapper::m_loadingRequests;
+
+BridgeWrapper::LoadingRequest::LoadingRequest(BridgeWrapper &wrapper) : m_wrapper(wrapper) { }
+
+void CALLBACK BridgeWrapper::LoadingRequest::Completed(HWND, UINT, ULONG_PTR token, LRESULT result)
+{
+	// Windows can deliver a completion after a failed bridge has been discarded.
+	// Cookies are never addresses and are never reused within this process.
+	if(auto found = m_loadingRequests.find(token); found != m_loadingRequests.end())
+	{
+		found->second->m_result = result;
+		found->second->m_done = true;
+	}
+}
+
+void BridgeWrapper::LoadingRequest::Start()
+{
+	MPT_ASSERT(theApp.InGuiThread());
+	static DWORD_PTR nextToken = 0;
+	m_token = ++nextToken;
+	m_loadingRequests.emplace(m_token, this);
+	m_slot = m_wrapper.CopyToSharedMemory(m_message, m_wrapper.m_sharedMem->ipcMessages);
+	if(m_slot < 0 || !SendMessageCallback(m_wrapper.m_sharedMem->bridgeCommWindow, WM_BRIDGE_MESSAGE_TO_BRIDGE,
+		m_wrapper.m_otherPluginID, m_slot, Completed, m_token))
+	{
+		m_done = true;
+		m_wrapper.m_failed.store(true);
+		throw BridgeException(U_("Could not submit asynchronous bridge request."));
+	}
+}
+
+BridgeWrapper::LoadingRequest::~LoadingRequest()
+{
+	MPT_ASSERT(m_done || !m_token);
+	FinishDisplayDeferral();
+	m_loadingRequests.erase(m_token);
+	if(m_slot >= 0) m_wrapper.m_sharedMem->ipcMessages[m_slot].header.isUsed = false;
+	if(m_aux) m_aux->used = false;
+}
+
+bool BridgeWrapper::LoadingRequest::FinishDisplayDeferral() noexcept
+{
+	if(!m_displayDeferred) return true;
+	m_displayDeferred = false;
+	bool update = false, finished = false;
+	try
+	{
+		if(WaitForSingleObject(m_wrapper.m_otherProcess, 0) == WAIT_TIMEOUT)
+		{
+			BridgeMessage end;
+			end.Dispatch(effVendorSpecific, kVendorOpenMPT, kDeferLoadingDisplayUpdates, 0, 0.0f, 0);
+			finished = m_wrapper.SendToBridge(end);
+			update = finished && end.dispatch.result != 0;
+		}
+	} catch(...) { /* Failure cleanup must still release the loading request. */ }
+	// No metadata collected while restoring may survive the transaction, even
+	// if the child failed. Publication and subsequent metadata queries run later.
+	m_wrapper.m_cachedProgNames.clear();
+	m_wrapper.m_cachedParamInfo.clear();
+	if(update)
+	{
+		try { CVstPlugin::MasterCallBack(&m_wrapper.m_sharedMem->effect, audioMasterUpdateDisplay, 0, 0, nullptr, 0); }
+		catch(...) { /* Display refresh cannot prevent loading cleanup. */ }
+	}
+	return finished;
+}
+
+bool BridgeWrapper::LoadingRequest::Poll()
+{
+	MPT_ASSERT(theApp.InGuiThread());
+	if(!m_done && WaitForSingleObject(m_wrapper.m_otherProcess, 0) == WAIT_TIMEOUT) return false;
+	DWORD exitCode = STILL_ACTIVE;
+	const bool haveExitCode = GetExitCodeProcess(m_wrapper.m_otherProcess, &exitCode) != FALSE;
+	m_done = true;
+	m_loadingRequests.erase(m_token);
+	if(m_result != WM_BRIDGE_SUCCESS)
+	{
+		m_wrapper.m_failed.store(true);
+		if(haveExitCode && exitCode != STILL_ACTIVE)
+			throw BridgeException(MPT_UFORMAT("Plugin bridge exited during asynchronous request (code 0x{}).")
+				(mpt::ufmt::hex0<8>(exitCode)));
+		throw BridgeException(U_("Plugin bridge failed during asynchronous request."));
+	}
+	m_wrapper.m_sharedMem->ipcMessages[m_slot].CopyTo(m_message);
+	m_slot = -1;
+	if(m_message.header.type == MsgHeader::exceptionMsg)
+	{
+		m_wrapper.m_failed.store(true);
+		throw BridgeException(U_("Plugin raised an exception during asynchronous request."));
+	}
+	if(!FinishDisplayDeferral()) throw BridgeException(U_("Could not finish bridge loading display deferral."));
 	return true;
 }
 
+bool BridgeWrapper::LoadingRequest::CopyChunk(std::vector<std::byte> &data)
+{
+	MPT_ASSERT(m_done && m_slot < 0 && m_message.dispatch.opcode == effGetChunk);
+	const auto size = m_message.dispatch.result;
+	if(size <= 0) return false;
+	MappedMemory memory;
+	const auto *name = reinterpret_cast<const wchar_t *>(&m_message.dispatch + 1);
+	if(!memory.Open(name) || memory.Size() < static_cast<uint32>(size))
+		throw BridgeException(U_("Could not read captured plugin state."));
+	data.resize(static_cast<size_t>(size) + 4);
+	std::memcpy(data.data(), "fEvN", 4);
+	std::memcpy(data.data() + 4, memory.Data(), size);
+	return true;
+}
+
+BridgeWrapper::LoadingInstance::LoadingInstance(const VSTPluginLib &plugin) : m_path(plugin.dllPath), m_started(GetTickCount())
+{
+	MPT_ASSERT(theApp.InGuiThread());
+	m_wrapper = new BridgeWrapper();
+	try
+	{
+		if(!m_wrapper->Init(m_path, Generation::Modern, nullptr, true))
+			throw BridgeException(U_("Could not launch plugin bridge."));
+	} catch(...) { delete m_wrapper; m_wrapper = nullptr; throw; }
+}
+
+BridgeWrapper::LoadingInstance::~LoadingInstance()
+{
+	m_request.reset();
+	if(m_wrapper)
+	{
+		if(m_ready) m_wrapper->DispatchToPlugin(effClose, 0, 0, nullptr, 0);
+		else
+		{
+			// No request is still executing when this owner is released.
+			if(m_wrapper->m_sharedMem->bridgeCommWindow)
+				PostMessage(m_wrapper->m_sharedMem->bridgeCommWindow, WM_BRIDGE_DELETE_PLUGIN, m_wrapper->m_otherPluginID, 0);
+			delete m_wrapper;
+		}
+	}
+}
+
+std::unique_ptr<BridgeWrapper::LoadingInstance> BridgeWrapper::BeginLoading(const VSTPluginLib &plugin)
+{
+	return std::unique_ptr<LoadingInstance>(new LoadingInstance(plugin));
+}
+
+bool BridgeWrapper::LoadingInstance::Poll()
+{
+	if(m_ready) return true;
+	if(!m_request)
+	{
+		const HANDLE objects[] = {m_wrapper->m_sigBridgeReady, m_wrapper->m_otherProcess};
+		const DWORD result = WaitForMultipleObjects(2, objects, FALSE, 0);
+		if(result == WAIT_TIMEOUT && GetTickCount() - m_started < 10000) return false;
+		if(result != WAIT_OBJECT_0) throw BridgeException(U_("Could not connect to plugin bridge."));
+		m_wrapper->m_otherPluginID = m_wrapper->m_sharedMem->bridgePluginID;
+		m_request.reset(new LoadingRequest(*m_wrapper));
+		m_request->m_message.Init(m_path.ToWide().c_str(), MIXBUFFERSIZE, m_wrapper->m_thisPluginID, ExceptionHandler::fullMemDump);
+		m_request->Start();
+		return false;
+	}
+	if(!m_request->Poll()) return false;
+	if(m_request->m_message.init.result != 1) throw BridgeException(mpt::ToUnicode(m_request->m_message.init.str));
+	m_request.reset();
+	m_wrapper->FinishInit();
+	m_ready = true;
+	return true;
+}
+
+AEffect *BridgeWrapper::LoadingInstance::TakeEffect()
+{
+	MPT_ASSERT(m_ready);
+	auto *effect = &m_wrapper->m_sharedMem->effect;
+	m_wrapper = nullptr;
+	return effect;
+}
+
+std::unique_ptr<BridgeWrapper::LoadingRequest> BridgeWrapper::BeginOpen(AEffect &effect)
+{
+	auto &wrapper = *static_cast<BridgeWrapper *>(effect.object);
+	std::unique_ptr<LoadingRequest> request(new LoadingRequest(wrapper));
+	request->m_message.Dispatch(effOpen, 0, 0, 0, 0.0f, 0);
+	request->Start();
+	return request;
+}
+
+
+std::unique_ptr<BridgeWrapper::LoadingRequest> BridgeWrapper::BeginChunk(AEffect &effect, int32 index, const void *data, uint32 size)
+{
+	auto &wrapper = *static_cast<BridgeWrapper *>(effect.object);
+	std::unique_ptr<LoadingRequest> request(new LoadingRequest(wrapper));
+	if(size > std::numeric_limits<uint32>::max() - sizeof(DispatchMsg)) throw BridgeException(U_("Plugin state is too large."));
+	request->m_aux = wrapper.GetAuxMemory(size + sizeof(DispatchMsg));
+	if(!request->m_aux) throw BridgeException(U_("Cannot allocate plugin state mapping."));
+	std::memcpy(request->m_aux->memory.Data(), data, size);
+	request->m_message.Dispatch(effSetChunk, index, size, size, 0.0f, size);
+	// Force auxiliary mapping even for a very small chunk. The child chooses
+	// mapping vs inline data from the declared header size.
+	request->m_message.header.size = std::max(request->m_message.header.size, static_cast<uint32>(sizeof(BridgeMessage) + 1));
+	std::memcpy(reinterpret_cast<char *>(&request->m_message.dispatch + 1), request->m_aux->name, sizeof(request->m_aux->name));
+	wrapper.m_cachedProgNames.clear();
+	wrapper.m_cachedParamInfo.clear();
+	BridgeMessage begin;
+	begin.Dispatch(effVendorSpecific, kVendorOpenMPT, kDeferLoadingDisplayUpdates, 0, 1.0f, 0);
+	if(!wrapper.SendToBridge(begin)) throw BridgeException(U_("Could not begin bridge loading display deferral."));
+	request->m_displayDeferred = begin.dispatch.result != 0;
+	request->Start();
+	return request;
+}
+
+
+std::unique_ptr<BridgeWrapper::LoadingRequest> BridgeWrapper::BeginGetChunk(AEffect &effect, int32 index)
+{
+	MPT_ASSERT(theApp.InGuiThread());
+	if(ConcurrencyFallbackReason(effect)) throw BridgeException(U_("Bridge cannot capture state asynchronously."));
+	auto &wrapper = *static_cast<BridgeWrapper *>(effect.object);
+	std::unique_ptr<LoadingRequest> request(new LoadingRequest(wrapper));
+	static uint32 nextChunk = 0;
+	const std::wstring name = L"Local\\openmpt-" + mpt::wfmt::val(GetCurrentProcessId()) + L"-capture-" + mpt::wfmt::val(++nextChunk);
+	const auto bytes = static_cast<uint32>((name.size() + 1) * sizeof(wchar_t));
+	MPT_ASSERT(bytes <= DISPATCH_DATA_SIZE);
+	request->m_message.Dispatch(effGetChunk, index, 0, bytes, 0.0f, bytes);
+	std::memcpy(&request->m_message.dispatch + 1, name.c_str(), bytes);
+	request->Start();
+	return request;
+}
 
 // Send an arbitrary message to the bridge.
 // Returns true if the message was processed by the bridge.
 bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 {
+	if(HasFailed()) return false;
 	const bool inAudioThread = m_isAudioThread || CMainFrame::GetMainFrame()->InAudioThread();
 	auto &messages = m_sharedMem->ipcMessages;
 	const auto msgID = CopyToSharedMemory(sendMsg, messages);
 	if(msgID < 0)
+	{
+		m_failed.store(true);
 		return false;
+	}
 	BridgeMessage &sharedMsg = messages[msgID];
 
 	if(!inAudioThread)
@@ -479,8 +746,14 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 		if(SendMessage(m_sharedMem->bridgeCommWindow, WM_BRIDGE_MESSAGE_TO_BRIDGE, m_otherPluginID, msgID) == WM_BRIDGE_SUCCESS)
 		{
 			sharedMsg.CopyTo(sendMsg);
-			return true;
+			if(sendMsg.header.type == MsgHeader::exceptionMsg)
+			{
+				m_failed.store(true);
+				return false;
+			}
+			return !m_failed.load();
 		}
+		m_failed.store(true);
 		return false;
 	}
 
@@ -498,6 +771,11 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 		{
 			// Message got answered
 			sharedMsg.CopyTo(sendMsg);
+			if(sendMsg.header.type == MsgHeader::exceptionMsg)
+			{
+				m_failed.store(true);
+				return false;
+			}
 			break;
 		} else if(result == WAIT_OBJECT_0 + 1)
 		{
@@ -506,7 +784,8 @@ bool BridgeWrapper::SendToBridge(BridgeMessage &sendMsg)
 		}
 	} while(result != WAIT_OBJECT_0 + 2 && result != WAIT_FAILED);
 
-	return (result == WAIT_OBJECT_0);
+	if(result != WAIT_OBJECT_0) m_failed.store(true);
+	return (result == WAIT_OBJECT_0) && !m_failed.load();
 }
 
 
@@ -523,6 +802,7 @@ void BridgeWrapper::ParseNextMessage(int msgID)
 	case MsgHeader::errorMsg:
 		// TODO Showing a message box here will deadlock as the main thread can be in a waiting state
 		//throw BridgeErrorException(msg.error.str);
+		m_failed.store(true);
 		break;
 	}
 }
@@ -657,6 +937,17 @@ intptr_t VSTCALLBACK BridgeWrapper::DispatchToPlugin(AEffect *effect, VstOpcodeT
 
 intptr_t BridgeWrapper::DispatchToPlugin(VstOpcodeToPlugin opcode, int32 index, intptr_t value, void *ptr, float opt)
 {
+	if(HasFailed())
+	{
+		// effClose still owns local teardown. Never call a failed plugin to close
+		// it: stop, editor close and chunk capture may all deadlock in its DLL.
+		if(opcode == effClose)
+		{
+			m_sharedMem->effect.object = nullptr;
+			delete this;
+		}
+		return 0;
+	}
 	std::vector<char> dispatchData(sizeof(DispatchMsg), 0);
 	int64 ptrOut = 0;
 	bool copyPtrBack = false, ptrIsSize = true;
@@ -1134,6 +1425,7 @@ void VSTCALLBACK BridgeWrapper::SetParameter(AEffect *effect, int32 index, float
 
 void BridgeWrapper::SetParameter(int32 index, float parameter)
 {
+	if(HasFailed()) return;
 	const CVstPlugin *plug = static_cast<CVstPlugin *>(m_sharedMem->effect.reservedForHost1);
 	AutomationQueue &autoQueue = m_sharedMem->automationQueue;
 	if(m_isSettingProgram || (plug && plug->IsResumed()))
@@ -1234,6 +1526,12 @@ void VSTCALLBACK BridgeWrapper::ProcessDoubleReplacing(AEffect *effect, double *
 template <typename buf_t>
 void BridgeWrapper::BuildProcessBuffer(ProcessMsg::ProcessType type, int32 numInputs, int32 numOutputs, buf_t **inputs, buf_t **outputs, int32 sampleFrames)
 {
+	if(HasFailed())
+	{
+		for(int32 i = 0; i < numOutputs; i++)
+			memset(outputs[i], 0, sampleFrames * sizeof(buf_t));
+		return;
+	}
 	if(!m_processMem.Good())
 	{
 		MPT_ASSERT_NOTREACHED();
@@ -1273,6 +1571,13 @@ void BridgeWrapper::BuildProcessBuffer(ProcessMsg::ProcessType type, int32 numIn
 	} while(result != WAIT_OBJECT_0 && result != WAIT_OBJECT_0 + 2 && result != WAIT_FAILED);
 
 	m_isAudioThread = false;
+
+	if(result != WAIT_OBJECT_0 || m_failed.load())
+	{
+		// A dead bridge must not publish stale or partially rendered audio.
+		m_failed.store(true);
+		memset(ptr, 0, numOutputs * sampleFrames * sizeof(buf_t));
+	}
 
 	for(int32 i = 0; i < numOutputs; i++)
 	{

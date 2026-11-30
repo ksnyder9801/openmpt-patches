@@ -605,7 +605,7 @@ bool CVstPluginManager::RemovePlugin(VSTPluginLib *pFactory)
 
 
 // Create an instance of a plugin.
-bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &sndFile)
+VSTPluginLib *CVstPluginManager::FindPlugin(const SNDMIXPLUGIN &mixPlugin) const
 {
 	VSTPluginLib *pFound = nullptr;
 
@@ -657,6 +657,13 @@ bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &snd
 		}
 	}
 
+	return pFound;
+}
+
+
+bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &sndFile)
+{
+	auto *pFound = FindPlugin(mixPlugin);
 	if(!pFound)
 		return false;
 
@@ -717,6 +724,24 @@ bool CVstPluginManager::CreateMixPlugin(SNDMIXPLUGIN &mixPlugin, CSoundFile &snd
 
 	return plugin != nullptr;
 }
+
+
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+void CVstPluginManager::PublishInitializedPlugin(SNDMIXPLUGIN &slot, IMixPlugin &plugin, int32 magic, int32 uniqueID)
+{
+	auto &factory = plugin.GetPluginFactory();
+	factory.pluginId1 = magic;
+	factory.pluginId2 = uniqueID;
+	// All bridge requests have finished before touching shared metadata.
+	factory.WriteToCache();
+	CriticalSection cs;
+	factory.InsertPluginInstanceIntoList(plugin);
+	slot.pMixPlugin = &plugin;
+	slot.Info.dwPluginId1 = factory.pluginId1;
+	slot.Info.dwPluginId2 = factory.pluginId2;
+	slot.Info.szLibraryName = factory.libraryName.ToUTF8();
+}
+#endif
 
 
 #ifdef MPT_WITH_VST

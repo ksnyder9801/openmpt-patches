@@ -142,6 +142,7 @@ public:
 	};
 	NoteToChannelMap m_noteChannel;	// Note -> Preview channel assignment
 
+	bool m_saveInProgress = false;
 	bool m_ShowSavedialog = false;
 	bool m_bHasValidPath = false; //becomes true if document is loaded or saved.
 

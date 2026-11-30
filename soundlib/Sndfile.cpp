@@ -33,6 +33,9 @@
 #include "../mptrack/Mptrack.h"	// For CTrackApp::OpenURL
 #include "../mptrack/Reporting.h"
 #include "../mptrack/TrackerSettings.h"
+#ifdef MPT_WITH_VST
+#include "../mptrack/Vstplug.h"
+#endif
 #endif // MODPLUG_TRACKER
 
 #ifdef MPT_EXTERNAL_SAMPLES
@@ -731,9 +734,16 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 	mpt::ustring notFoundText;
 #endif // MODPLUG_TRACKER
 	std::vector<const SNDMIXPLUGININFO *> notFoundIDs;
+	bool initializedWithDialog = false;
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	initializedWithDialog = theApp.InGuiThread();
+#endif
 
 	if((loadFlags & (loadPluginData | loadPluginInstance)) == (loadPluginData | loadPluginInstance))
 	{
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+		if(initializedWithDialog) CVstPlugin::InitializePluginsOnLoad(*this);
+#endif
 		for(PLUGINDEX plug = 0; plug < MAX_MIXPLUGINS; plug++)
 		{
 			auto &plugin = m_MixPlugins[plug];
@@ -749,14 +759,16 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 					CMainFrame::GetMainFrame()->SetHelpText(mpt::ToCString(s));
 				}
 #endif // MODPLUG_TRACKER
-				CreateMixPluginProc(plugin, *this);
+				if(!initializedWithDialog)
+					CreateMixPluginProc(plugin, *this);
 				if(plugin.pMixPlugin)
 				{
-					// Plugin was found
-					plugin.pMixPlugin->RestoreAllParameters(plugin.defaultProgram);
+					// The loading dialog has already created and restored this instance.
+					if(!initializedWithDialog)
+						plugin.pMixPlugin->RestoreAllParameters(plugin.defaultProgram);
 
 					// Special handling for instrument plugins in ProcessMixOps was removed
-					if(m_dwLastSavedWithVersion < MPT_V("1.32.00.11"))
+					if(!initializedWithDialog && m_dwLastSavedWithVersion < MPT_V("1.32.00.11"))
 					{
 						if(plugin.pMixPlugin->IsInstrument())
 							plugin.SetMixMode(PluginMixMode::Instrument);
@@ -783,6 +795,26 @@ bool CSoundFile::CreateInternal(FileReader file, ModLoadingFlags loadFlags)
 			}
 		}
 	}
+
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	if(initializedWithDialog && (loadFlags & (loadPluginData | loadPluginInstance)) == (loadPluginData | loadPluginInstance))
+	{
+		// Restoration can change the number of inputs. Apply compatibility fixes
+		// only after initialization has finished, before exposing the loaded song.
+		if(m_dwLastSavedWithVersion < MPT_V("1.32.00.11"))
+		{
+			for(auto &plugin : m_MixPlugins)
+			{
+				if(!plugin.pMixPlugin)
+					continue;
+				if(plugin.pMixPlugin->IsInstrument())
+					plugin.SetMixMode(PluginMixMode::Instrument);
+				if(!plugin.pMixPlugin->GetNumInputChannels())
+					plugin.SetExpandedMix(false);
+			}
+		}
+	}
+#endif
 
 	// Set up mix levels (also recalculates plugin mix levels - must be done after plugins were loaded)
 	SetMixLevels(m_nMixLevels);
