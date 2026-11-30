@@ -44,7 +44,18 @@ namespace
 	{
 		if(!dc.CreateCompatibleDC(&compatibleDC))
 			return false;
-		if(!bitmap.CreateCompatibleBitmap(&compatibleDC, size.cx, size.cy))
+		// GDI+ can draw into a 32-bit DIB without converting a device bitmap.
+		BITMAPINFO info{};
+		info.bmiHeader.biSize = sizeof(info.bmiHeader);
+		info.bmiHeader.biWidth = size.cx;
+		info.bmiHeader.biHeight = -size.cy;
+		info.bmiHeader.biPlanes = 1;
+		info.bmiHeader.biBitCount = 32;
+		void *pixels = nullptr;
+		if(HBITMAP dib = CreateDIBSection(compatibleDC, &info, DIB_RGB_COLORS, &pixels, nullptr, 0))
+		{
+			bitmap.Attach(dib);
+		} else if(!bitmap.CreateCompatibleBitmap(&compatibleDC, size.cx, size.cy))
 		{
 			dc.DeleteDC();
 			return false;
@@ -905,7 +916,7 @@ void CViewInstrument::UpdateView(UpdateHint hint, CObject *pObj)
 }
 
 
-void CViewInstrument::DrawGrid(Gdiplus::Graphics &graphics, uint32 speed)
+void CViewInstrument::DrawGrid(uint32 speed)
 {
 	if(speed == 0)
 		return;
@@ -927,20 +938,17 @@ void CViewInstrument::DrawGrid(Gdiplus::Graphics &graphics, uint32 speed)
 
 	const uint32 startTick = mpt::align_down(static_cast<uint32>(ScreenToTick(0)), speed);
 	const uint32 endTick = mpt::align_down(static_cast<uint32>(ScreenToTick(m_rcClient.Width())), speed);
-	const auto height = static_cast<Gdiplus::REAL>(m_rcClient.bottom);
-
-	Gdiplus::Pen pen{Gdiplus::Color{}, static_cast<Gdiplus::REAL>(m_lineWidth)};
 	for(uint32 tick = startTick, row = startTick / speed; tick <= endTick; tick += speed, row++)
 	{
+		COLORREF color = RGB(0x33, 0x33, 0x33);
 		if(rowsPerMeasure > 0 && row % rowsPerMeasure == 0)
-			pen.SetColor(Gdiplus::Color{0x80, 0x80, 0x80});
+			color = RGB(0x80, 0x80, 0x80);
 		else if(rowsPerBeat > 0 && row % rowsPerBeat == 0)
-			pen.SetColor(Gdiplus::Color{0x55, 0x55, 0x55});
-		else
-			pen.SetColor(Gdiplus::Color{0x33, 0x33, 0x33});
+			color = RGB(0x55, 0x55, 0x55);
 
-		const Gdiplus::REAL x = GDIP::LineCenter(TickToScreen(tick), m_lineWidth);
-		graphics.DrawLine(&pen, x, 0.0f, x, height);
+		// Each grid line covers whole pixel columns at every DPI.
+		const int x = GDIP::LineStart(TickToScreen(tick), m_lineWidth);
+		m_dcEnvelope.FillSolidRect(x, 0, m_lineWidth, m_rcClient.Height(), color);
 	}
 }
 
@@ -968,15 +976,23 @@ void CViewInstrument::OnDraw(CDC *pDC)
 	}
 	m_rcOldClient = m_rcClient;
 
+	// TODO: Speed really needs to be taken from GUI notifications rather than directly from sound engine
+	DrawEnvelope(pModDoc->GetSoundFile().m_PlayState.m_nMusicSpeed);
+	m_dcMemMain.BitBlt(0, 0, m_rcClient.Width(), m_rcClient.Height(), &m_dcEnvelope, 0, 0, SRCCOPY);
+	DrawPositionMarks();
+	pDC->BitBlt(m_rcClient.left, m_rcClient.top, m_rcClient.Width(), m_rcClient.Height(), &m_dcMemMain, 0, 0, SRCCOPY);
+}
+
+
+void CViewInstrument::DrawEnvelope(uint32 speed)
+{
+	const auto &colors = TrackerSettings::Instance().rgbCustomColors;
+	m_dcEnvelope.FillSolidRect(m_rcClient, colors[MODCOLOR_BACKENV]);
+	if(m_drawGrid)
+		DrawGrid(speed);
+
 	Gdiplus::Graphics graphics{m_dcEnvelope};
 	GDIP::SetupGraphics(graphics);
-
-	const auto &colors = TrackerSettings::Instance().rgbCustomColors;
-	graphics.Clear(GDIP::ToColor(colors[MODCOLOR_BACKENV]));
-	// TODO: Speed really needs to be taken from GUI notifications rather than directly from sound engine
-	if(m_drawGrid)
-		DrawGrid(graphics, pModDoc->GetSoundFile().m_PlayState.m_nMusicSpeed);
-
 	const Gdiplus::Color colorShadow = GDIP::ToColor(GetSysColor(COLOR_BTNSHADOW)), colorHighlight{0x99, 0x99, 0x99};
 	const auto lineWidth = static_cast<Gdiplus::REAL>(m_lineWidth);
 	const auto height = static_cast<Gdiplus::REAL>(m_rcClient.bottom);
@@ -1058,10 +1074,6 @@ void CViewInstrument::OnDraw(CDC *pDC)
 			nodePen.SetColor(Gdiplus::Color{0xFF, 0xFF, 0xFF});
 		graphics.DrawRectangle(&nodePen, points[i].x + nodeOffset, points[i].y + nodeOffset, nodeSize, nodeSize);
 	}
-
-	m_dcMemMain.BitBlt(0, 0, m_rcClient.Width(), m_rcClient.Height(), &m_dcEnvelope, 0, 0, SRCCOPY);
-	DrawPositionMarks();
-	pDC->BitBlt(m_rcClient.left, m_rcClient.top, m_rcClient.Width(), m_rcClient.Height(), &m_dcMemMain, 0, 0, SRCCOPY);
 }
 
 
