@@ -10,6 +10,7 @@
 
 #include "stdafx.h"
 #include "VSTEditor.h"
+#include "HighDPISupport.h"
 #include "resource.h"
 #include "Vstplug.h"
 
@@ -72,15 +73,21 @@ void COwnerVstEditor::UpdateParamDisplays()
 
 bool COwnerVstEditor::OpenEditor(CWnd *parent)
 {
-	Create(IDD_PLUGINEDITOR, parent);
+	CVstPlugin &vstPlug = static_cast<CVstPlugin &>(m_VstPlugin);
+	{
+		// Let the bridge retain its plugin's DPI context when embedding its
+		// editor, rather than forcing a cross-process DPI-awareness reset.
+		// Restore the thread's hosting policy before calling into the plugin.
+		HighDPISupport::MixedDPIHostingScope mixedDPIHosting{vstPlug.isBridged};
+		Create(IDD_PLUGINEDITOR, parent);
 
-	// Some plugins (e.g. ProteusVX) need to be planted into another control or else they will break our window proc, making the window unusable.
-	m_plugWindow.Create(nullptr, WS_CHILD | WS_VISIBLE, CRect(0, 0, 100, 100), this);
+		// Some plugins (e.g. ProteusVX) need to be planted into another control or else they will break our window proc, making the window unusable.
+		m_plugWindow.Create(nullptr, WS_CHILD | WS_VISIBLE, CRect(0, 0, 100, 100), this);
+	}
 
 	// Set editor window size
 	Vst::ERect rect{};
 	Vst::ERect *pRect = nullptr;
-	CVstPlugin &vstPlug = static_cast<CVstPlugin &>(m_VstPlugin);
 	vstPlug.Dispatch(Vst::effEditGetRect, 0, 0, &pRect, 0);
 	if(pRect) rect = *pRect;
 	vstPlug.Dispatch(Vst::effEditOpen, 0, 0, m_plugWindow.m_hWnd, 0);
@@ -120,6 +127,23 @@ bool COwnerVstEditor::SetSize(int contentWidth, int contentHeight)
 	}
 	m_width = contentWidth;
 	m_height = contentHeight;
+	if(static_cast<const CVstPlugin &>(m_VstPlugin).isBridged)
+	{
+		// A mixed-hosted bridge child keeps its own logical coordinate space.
+		// Convert its requested client size to the host container's space; do
+		// not change the sizes sent to the plugin or its bridge-side wrapper.
+		if(const HWND child = ::GetWindow(m_plugWindow, GW_CHILD))
+		{
+			const auto childDPI = HighDPISupport::GetDpiForWindow(child);
+			const auto hostDPI = HighDPISupport::GetDpiForWindow(m_plugWindow);
+			if(childDPI && hostDPI && childDPI != hostDPI)
+			{
+				contentWidth = MulDiv(contentWidth, hostDPI, childDPI);
+				contentHeight = MulDiv(contentHeight, hostDPI, childDPI);
+				if(contentWidth < 0 || contentHeight < 0) return false;
+			}
+		}
+	}
 
 	CRect rcWnd, rcClient;
 
