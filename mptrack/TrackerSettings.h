@@ -862,6 +862,7 @@ public:
 	CachedSetting<bool> patternNoEditPopup;
 	CachedSetting<bool> patternStepCommands;
 	CachedSetting<bool> patternVolColHex;
+	CachedSetting<bool> patternWaveformPreview; // Experimental source-sample overlay, advanced setting only.
 	CachedSetting<FlagSet<PatternSetup>> patternSetup;
 	CachedSetting<uint32> m_nRowHighlightMeasures; // primary (measures) and secondary (beats) highlight
 	CachedSetting<uint32> m_nRowHighlightBeats;	// primary (measures) and secondary (beats) highlight

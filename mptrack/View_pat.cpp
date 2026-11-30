@@ -427,6 +427,9 @@ PatternCursor::Columns CViewPattern::LastVisibleColumn() const noexcept
 // Set document as modified and optionally update all pattern views.
 void CViewPattern::SetModified(bool updateAllViews)
 {
+	// A changed trigger/offset/timing command also changes its preview tail.
+	if(TrackerSettings::Instance().patternWaveformPreview)
+		InvalidatePattern(false, true);
 	CModDoc *pModDoc = GetDocument();
 	if(pModDoc != nullptr)
 	{

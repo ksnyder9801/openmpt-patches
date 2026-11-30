@@ -94,6 +94,43 @@ static void MixColors(CFastBitmap &dib, ModColor target, ModColor src1, ModColor
 }
 
 
+static constexpr uint8 previewShades = 33;
+static constexpr uint8 previewPalette = MAX_MODPALETTECOLORS;
+static_assert(previewPalette + 2 * previewShades <= 128);
+
+// The one-row bitmap can reuse palette entries for each row's background.
+// Also populate the blended entries used for adjacent and disabled rows.
+static void UpdateSamplePreviewPalette(CFastBitmap &dib, int background)
+{
+	const auto &colors = TrackerSettings::Instance().rgbCustomColors;
+	const auto blend = colors[MODCOLOR_BLENDCOLOR];
+	COLORREF rowBackground = colors[MODCOLOR_BACKNORMAL];
+	if(background == MODCOLOR_2NDHIGHLIGHT)
+	{
+		const auto a = colors[MODCOLOR_BACKHILIGHT], b = colors[MODCOLOR_BACKNORMAL];
+		rowBackground = RGB(HighlightColor(GetRValue(a), GetRValue(b)), HighlightColor(GetGValue(a), GetGValue(b)), HighlightColor(GetBValue(a), GetBValue(b)));
+	} else if(background >= 0 && background < MAX_MODCOLORS)
+		rowBackground = colors[background];
+	for(int selected = 0; selected < 2; selected++)
+	{
+		const auto back = selected ? colors[MODCOLOR_BACKSELECTED] : rowBackground;
+		const auto front = colors[selected ? MODCOLOR_TEXTSELECTED : MODCOLOR_TEXTNORMAL];
+		for(uint8 shade = 0; shade < previewShades; shade++)
+		{
+			const double coverage = double(shade) / (previewShades - 1);
+			const double opacity = PatternSamplePreview::Opacity(coverage);
+			const auto r = PatternSamplePreview::BlendChannel(GetRValue(back), GetRValue(front), opacity);
+			const auto g = PatternSamplePreview::BlendChannel(GetGValue(back), GetGValue(front), opacity);
+			const auto b = PatternSamplePreview::BlendChannel(GetBValue(back), GetBValue(front), opacity);
+			const auto index = static_cast<uint8>(previewPalette + selected * previewShades + shade);
+			dib.SetColor(index, RGB(r, g, b));
+			const auto grey = (r >> 2) + (g >> 1) + (b >> 2);
+			dib.SetColor(index + 128, RGB((grey + GetRValue(blend)) >> 1, (grey + GetGValue(blend)) >> 1, (grey + GetBValue(blend)) >> 1));
+		}
+	}
+}
+
+
 void CViewPattern::UpdateColors()
 {
 	m_Dib.SetAllColors(0, MAX_MODCOLORS, TrackerSettings::Instance().rgbCustomColors.data());
@@ -183,12 +220,22 @@ int CViewPattern::GetSmoothScrollOffset() const
 
 void CViewPattern::UpdateView(UpdateHint hint, CObject *pObj)
 {
+	const bool waveformPreview = TrackerSettings::Instance().patternWaveformPreview;
+	const auto sampleHint = hint.ToType<SampleHint>();
+	if(sampleHint.GetType()[HINT_MODTYPE | HINT_SAMPLEDATA])
+	{
+		if(sampleHint.GetType()[HINT_MODTYPE] || !sampleHint.GetSample()) m_samplePreviewPeaks.clear();
+		else m_samplePreviewPeaks.erase(sampleHint.GetSample());
+	}
+	if(waveformPreview && (sampleHint.GetType()[HINT_SAMPLEINFO | HINT_SAMPLEDATA] || hint.ToType<InstrumentHint>().GetType()[HINT_INSTRUMENT | HINT_ENVELOPE]))
+		InvalidatePattern(false, true);
 	if(pObj == this)
 	{
 		return;
 	}
 	if(hint.GetType()[HINT_MPTOPTIONS])
 	{
+		if(!waveformPreview) m_samplePreviewPeaks.clear();
 		PatternFont::UpdateFont(m_hWnd);
 		UpdateColors();
 		UpdateSizes();
@@ -219,20 +266,25 @@ void CViewPattern::UpdateView(UpdateHint hint, CObject *pObj)
 	}
 
 	const PatternHint patternHint = hint.ToType<PatternHint>();
-	const PATTERNINDEX updatePat = patternHint.GetPattern();
-	if(hint.GetType() == HINT_PATTERNDATA
-		&& m_nPattern != updatePat
-		&& updatePat != 0
-		&& updatePat != GetNextPattern()
-		&& updatePat != GetPrevPattern())
-		return;
-
-	if(patternHint.GetType()[HINT_MODTYPE | HINT_PATTERNDATA])
+	if(waveformPreview)
 	{
-		InvalidatePattern(false, true);
-	} else if(patternHint.GetType()[HINT_PATTERNROW])
+		// A trigger, instrument or timing edit can affect every following row
+		// and the lookback, including when the edited pattern is not visible.
+		if(patternHint.GetType()[HINT_MODTYPE | HINT_PATTERNDATA | HINT_PATTERNROW] || hint.ToType<SequenceHint>().GetType()[HINT_MODSEQUENCE] || generalHint.GetType()[HINT_MODGENERAL])
+			InvalidatePattern(false, true);
+	} else
 	{
-		InvalidateRow(static_cast<const RowHint &>(hint).GetRow());
+		const PATTERNINDEX updatePat = patternHint.GetPattern();
+		if(hint.GetType() == HINT_PATTERNDATA
+			&& m_nPattern != updatePat
+			&& updatePat != 0
+			&& updatePat != GetNextPattern()
+			&& updatePat != GetPrevPattern())
+			return;
+		if(patternHint.GetType()[HINT_MODTYPE | HINT_PATTERNDATA])
+			InvalidatePattern(false, true);
+		else if(patternHint.GetType()[HINT_PATTERNROW])
+			InvalidateRow(static_cast<const RowHint &>(hint).GetRow());
 	}
 }
 
@@ -835,6 +887,235 @@ static constexpr UINT EncodeRowColor(int rowBkCol, int rowCol, bool rowSelected)
 }
 
 
+std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSamplePreviews(PATTERNINDEX patternIndex, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel)
+{
+	const auto &sndFile = GetDocument()->GetSoundFile();
+	const auto &pattern = sndFile.Patterns[patternIndex];
+	const auto &order = Order();
+	constexpr int maxOrders = 16, maxRows = 2048;
+	struct SourceRow { PATTERNINDEX pattern; ROWINDEX row; double seconds = 0; };
+	std::vector<SourceRow> rows;
+	ORDERINDEX context = ORDERINDEX_INVALID;
+	// Prefer the actual selected occurrence, then the nearest occurrence for the
+	// adjacent-pattern display. Reused patterns / control flow remain ambiguous.
+	if(m_nOrder < order.size() && order[m_nOrder] == patternIndex)
+		context = m_nOrder;
+	else for(int distance = 1; distance <= maxOrders && context == ORDERINDEX_INVALID; distance++)
+	{
+		for(const int64 candidate : {int64(m_nOrder) - distance, int64(m_nOrder) + distance})
+			if(candidate >= 0 && candidate < static_cast<int64>(order.size()) && order[static_cast<ORDERINDEX>(candidate)] == patternIndex)
+			{
+				context = static_cast<ORDERINDEX>(candidate);
+				break;
+			}
+	}
+	if(context != ORDERINDEX_INVALID)
+	{
+		for(int64 ord = int64(context) - 1, count = 0; ord >= 0 && count < maxOrders && rows.size() < maxRows; ord--, count++)
+		{
+			const auto patIndex = order[static_cast<ORDERINDEX>(ord)];
+			if(patIndex == PATTERNINDEX_INVALID) break; // stop marker
+			if(!sndFile.Patterns.IsValidPat(patIndex)) continue; // skip marker
+			const auto &pat = sndFile.Patterns[patIndex];
+			for(int r = pat.GetNumRows() - 1; r >= 0 && rows.size() < maxRows; r--)
+				rows.push_back({patIndex, static_cast<ROWINDEX>(r)});
+		}
+		std::reverse(rows.begin(), rows.end());
+	}
+	const int historyRows = static_cast<int>(rows.size());
+	for(ROWINDEX r = 0; r < pattern.GetNumRows(); r++) rows.push_back({patternIndex, r});
+	auto tempo = order.GetDefaultTempo();
+	uint32 speed = order.GetDefaultSpeed();
+	for(auto &source : rows)
+	{
+		const auto &pat = sndFile.Patterns[source.pattern];
+		for(CHANNELINDEX ch = 0; ch < sndFile.GetNumChannels(); ch++)
+		{
+			const auto &m = *pat.GetpModCommand(source.row, ch);
+			if(m.IsPcNote()) continue;
+			if(m.command == CMD_SPEED && m.param) speed = m.param;
+			if(m.command == CMD_TEMPO && m.param >= ((sndFile.GetType() & (MOD_TYPE_MOD | MOD_TYPE_XM | MOD_TYPE_MED | MOD_TYPE_MDL)) ? 1 : 32))
+				tempo = TEMPO(m.param, 0);
+		}
+		source.seconds = (sndFile.m_nTempoMode == TempoMode::Alternative ? 1.0 : 2.5) * speed / tempo.ToDouble();
+		if(sndFile.m_nTempoMode == TempoMode::Modern)
+		{
+			const auto rowsPerBeat = pat.GetOverrideSignature() ? pat.GetRowsPerBeat() : sndFile.m_nDefaultRowsPerBeat;
+			source.seconds = 60.0 / (tempo.ToDouble() * std::max<uint32>(1, rowsPerBeat));
+			const auto &swing = pat.HasTempoSwing() ? pat.GetTempoSwing() : sndFile.m_tempoSwing;
+			if(!swing.empty()) source.seconds *= double(swing[source.row % swing.size()]) / TempoSwing::Unity;
+		}
+	}
+	std::vector<std::vector<SamplePreview>> previews(sndFile.GetNumChannels());
+	const auto loopFor = [](const ModSample &sample, bool sustain) -> PatternSamplePreview::Loop
+	{
+		if(sustain && sample.uFlags[CHN_SUSTAINLOOP])
+			return {sample.nSustainStart, sample.nSustainEnd, sample.uFlags[CHN_PINGPONGSUSTAIN]};
+		if(sample.uFlags[CHN_LOOP])
+			return {sample.nLoopStart, sample.nLoopEnd, sample.uFlags[CHN_PINGPONGLOOP]};
+		return {};
+	};
+	for(CHANNELINDEX ch = firstChannel; ch < lastChannel; ch++)
+	{
+		ModCommand::INSTR instrument = 0;
+		PatternSamplePreview::Offsets offsets;
+		std::optional<SamplePreview> current;
+		bool sustain = false;
+		const auto finish = [&](int end)
+		{
+			if(!current || end <= 0 || current->first >= end) return;
+			auto preview = *current;
+			preview.end = end;
+			if(preview.first < 0)
+			{
+				PatternSamplePreview::Advance(preview.cursor, -double(preview.first) * m_szCell.cy * preview.framesPerPixel, preview.loop, sndFile.GetSample(preview.sample).nLength);
+				preview.first = 0;
+			}
+			if(preview.cursor.active) previews[ch].push_back(preview);
+		};
+		for(size_t index = 0; index < rows.size(); index++)
+		{
+			const auto &source = rows[index];
+			const auto &command = *sndFile.Patterns[source.pattern].GetpModCommand(source.row, ch);
+			const int r = static_cast<int>(index) - historyRows;
+			if(command.IsPcNote()) continue;
+			if(command.instr) instrument = command.instr;
+			const bool highCommand = command.command == CMD_S3MCMDEX && (command.param & 0xF0) == 0xA0;
+			if(highCommand) offsets.high = uint64(command.param & 0x0F) << 16;
+			uint32 extendedRows = 0;
+			uint64 offsetParam = 0;
+			if(command.command == CMD_OFFSET)
+			{
+				offsetParam = sndFile.CalculateXParam(source.pattern, source.row, ch, &extendedRows);
+				if(!extendedRows) offsetParam <<= 8;
+				offsets.Remember(offsetParam, !sndFile.m_playBehaviour[kFT2OffsetMemoryRequiresNote] || command.IsNote());
+			}
+			if(command.note == NOTE_KEYOFF || command.command == CMD_KEYOFF)
+			{
+				if(current && sustain)
+				{
+					finish(r);
+					const auto &sample = sndFile.GetSample(current->sample);
+					PatternSamplePreview::Advance(current->cursor, double(r - current->first) * m_szCell.cy * current->framesPerPixel, current->loop, sample.nLength);
+					PatternSamplePreview::Release(current->cursor);
+					current->loop = loopFor(sample, false);
+					current->first = r;
+					sustain = false;
+				}
+				if(!command.IsNote()) continue;
+			}
+			if(command.note == NOTE_NOTECUT || command.note == NOTE_FADE)
+			{
+				finish(r);
+				current.reset();
+				continue;
+			}
+			if(!command.IsNote()) continue;
+			finish(r);
+			current.reset();
+			const auto sampleIndex = sndFile.GetSampleIndex(command.note, instrument);
+			if(!sampleIndex) continue;
+			const auto &sample = sndFile.GetSample(sampleIndex);
+			if(!sample.HasSampleData() || sample.uFlags[CHN_ADLIB]) continue;
+			int note = command.note;
+			if(sndFile.GetNumInstruments() && instrument <= sndFile.GetNumInstruments() && sndFile.Instruments[instrument])
+				note = sndFile.Instruments[instrument]->NoteMap[note - NOTE_MIN];
+			if(!ModCommand::IsNote(static_cast<ModCommand::NOTE>(note))) continue;
+			if(sndFile.UseFinetuneAndTranspose()) note += sample.RelativeTone;
+			note = Clamp(note, int(NOTE_MIN), int(NOTE_MAX));
+			const auto period = sndFile.GetPeriodFromNote(note, sample.nFineTune, sample.nC5Speed);
+			const double frequency = double(sndFile.GetFreqFromPeriod(period, sample.nC5Speed)) / (1 << FREQ_FRACBITS);
+			if(frequency <= 0) continue;
+			uint64 offset = highCommand ? offsets.high : 0;
+			if(command.volcmd == VOLCMD_OFFSET)
+			{
+				if(command.vol > 0 && command.vol <= std::size(sample.cues))
+					offset = offsets.Cue(command.command == CMD_OFFSET ? offsetParam : 0, sample.cues[command.vol - 1], command.command != CMD_OFFSET || extendedRows != 0);
+				else if(command.vol == 0 && command.command == CMD_OFFSET)
+					offset = offsets.Percentage(sample.nLength, offsetParam, extendedRows);
+				else if(command.vol == 0) offset = offsets.memory;
+			} else if(command.command == CMD_OFFSET)
+			{
+				offset = offsets.Absolute(offsetParam, extendedRows != 0);
+			} else if(command.command == CMD_OFFSETPERCENTAGE)
+			{
+				offset = uint64(sample.nLength) * command.param / 256;
+			}
+			if((sndFile.GetType() & (MOD_TYPE_MDL | MOD_TYPE_PTM)) && sample.uFlags[CHN_16BIT]) offset /= 2;
+			sustain = sample.uFlags[CHN_SUSTAINLOOP] && loopFor(sample, true).Valid(sample.nLength);
+			SamplePreview preview;
+			preview.first = r;
+			preview.sample = sampleIndex;
+			preview.framesPerPixel = frequency * source.seconds / m_szCell.cy;
+			preview.cursor.position = static_cast<double>(offset);
+			preview.cursor.active = offset < sample.nLength;
+			preview.loop = loopFor(sample, sustain);
+			current = preview;
+		}
+		finish(pattern.GetNumRows());
+	}
+	return previews;
+}
+
+
+void CViewPattern::DrawSamplePreview(const SamplePreview &preview, ROWINDEX row, int x, int width, int background)
+{
+	using namespace PatternSamplePreview;
+	const auto &sample = GetDocument()->GetSoundFile().GetSample(preview.sample);
+	if(!sample.HasSampleData()) return;
+	auto cursor = preview.cursor;
+	Advance(cursor, double(int(row) - preview.first) * m_szCell.cy * preview.framesPerPixel, preview.loop, sample.nLength);
+	if(!cursor.active) return;
+	const auto read = [&](uint64_t frame)
+	{
+		Peak peak;
+		for(uint8 side = 0; side < sample.GetNumChannels(); side++)
+		{
+			const auto index = frame * sample.GetNumChannels() + side;
+			peak.Add(sample.uFlags[CHN_16BIT] ? sample.sample16()[index] : int(sample.sample8()[index]) * 256);
+		}
+		return peak;
+	};
+	auto &cache = m_samplePreviewPeaks[preview.sample];
+	if(cache.data != sample.samplev() || cache.length != sample.nLength || cache.channels != sample.GetNumChannels() || cache.bytesPerValue != sample.GetElementarySampleSize())
+	{
+		cache.peaks.Build(sample.nLength, read);
+		cache.data = sample.samplev();
+		cache.length = sample.nLength;
+		cache.channels = sample.GetNumChannels();
+		cache.bytesPerValue = sample.GetElementarySampleSize();
+	}
+	const int halfWidth = (width - SEPARATOR_WIDTH - 4) / 2;
+	if(halfWidth <= 0) return;
+	for(int py = 0; py < m_szCell.cy && cursor.active; py++)
+	{
+		std::array<Span, timeSamples> spans{};
+		double left = 2 * halfWidth + 1, right = 0;
+		for(auto &span : spans)
+		{
+			if(!cursor.active) break;
+			Peak peak;
+			Walk(cursor, preview.framesPerPixel / timeSamples, preview.loop, sample.nLength,
+				[&](uint64_t first, uint64_t end) { peak.Add(cache.peaks.Query(first, end, read)); });
+			if(peak.Empty()) continue;
+			span = PeakSpan(peak, halfWidth);
+			left = std::min(left, span.left);
+			right = std::max(right, span.right);
+		}
+		const int firstPixel = std::max(0, static_cast<int>(std::floor(left)));
+		const int endPixel = std::min(2 * halfWidth + 1, static_cast<int>(std::ceil(right)));
+		for(int px = firstPixel; px < endPixel; px++)
+		{
+			const double coverage = PixelCoverage(spans, px);
+			if(coverage <= 0) continue;
+			const auto shade = static_cast<uint8>(std::round(coverage * (previewShades - 1)));
+			m_Dib.BackgroundSpan(x + 2 + px, py, 1, static_cast<uint8>(background), static_cast<uint8>(previewPalette + shade));
+			m_Dib.BackgroundSpan(x + 2 + px, py, 1, MODCOLOR_BACKSELECTED, static_cast<uint8>(previewPalette + previewShades + shade));
+		}
+	}
+}
+
+
 void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nPattern, bool selEnable,
 	bool isPlaying, ROWINDEX startRow, ROWINDEX numRows, CHANNELINDEX startChan, CRect &rcClient, int *pypaint)
 {
@@ -847,6 +1128,7 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 	const CPattern &pattern = sndFile.Patterns[nPattern];
 	const FlagSet<PatternSetup> patternSetupFlags = TrackerSettings::Instance().patternSetup;
 	const bool volumeColumnIsHex = TrackerSettings::Instance().patternVolColHex;
+	const bool waveformPreview = TrackerSettings::Instance().patternWaveformPreview;
 
 	const PATTERNFONT *pfnt = PatternFont::currentFont;
 	CRect rect;
@@ -867,6 +1149,8 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 	CHANNELINDEX maxcol = ncols;
 	while((maxcol > startChan) && (m_chnState[maxcol -1].selectedCols & COLUMN_BITS_INVISIBLE))
 		maxcol--;
+
+	const auto previews = waveformPreview ? BuildSamplePreviews(nPattern, startChan, maxcol) : std::vector<std::vector<SamplePreview>>{};
 
 	// Check if there's no "hole" in the visible columns (to speed up empty pattern cell drawing)
 	bool allColumnsConsecutive = true;
@@ -1004,6 +1288,7 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 		}
 		// Optimization: same row color ?
 		const bool useSpeedUpMask = (oldrowcolor == EncodeRowColor(row_bkcol, row_col, bRowSel)) && !blendModeChanged;
+		if(waveformPreview) UpdateSamplePreviewPalette(m_Dib, row_bkcol);
 		xbmp = nbmp = 0;
 		do
 		{
@@ -1015,7 +1300,7 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 			const auto defaultVolume = patternSetupFlags[PatternSetup::ShowDefaultVolume] ? DrawDefaultVolume(*m) : std::nullopt;
 
 			DWORD dwSpeedUpMask = 0;
-			if(useSpeedUpMask && (m_chnState[col].selectedCols & COLUMN_BITS_SKIP) && (row))
+			if(useSpeedUpMask && (!waveformPreview || previews[col].empty()) && (m_chnState[col].selectedCols & COLUMN_BITS_SKIP) && (row))
 			{
 				const ModCommand *mold = m - ncols;
 				const auto oldDefaultVolume = patternSetupFlags[PatternSetup::ShowDefaultVolume] ? DrawDefaultVolume(*mold) : std::nullopt;
@@ -1231,6 +1516,17 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 				}
 			}
 		DoBlit:
+			if(waveformPreview)
+			{
+				for(const auto &preview : previews[col])
+				{
+					if(int(row) >= preview.first && int(row) < preview.end)
+					{
+						DrawSamplePreview(preview, row, xbmp, nColumnWidth, row_bkcol);
+						break;
+					}
+				}
+			}
 			nbmp++;
 			xbmp += nColumnWidth;
 			xpaint += nColumnWidth;
