@@ -977,6 +977,7 @@ public:
 	// Plugins
 
 	Setting<bool> bridgeAllPlugins;
+	Setting<uint32> bridgeInitializationConcurrency;
 	Setting<bool> enableAutoSuspend;
 	CachedSetting<bool> midiMappingInPluginEditor;
 	Setting<mpt::ustring> pluginProjectPath;

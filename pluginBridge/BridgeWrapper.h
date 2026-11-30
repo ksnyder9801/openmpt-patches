@@ -173,6 +173,8 @@ protected:
 #endif // MPT_WITH_WINDOWS10
 
 	Generation m_Generation = Generation::Modern;
+	std::atomic<bool> m_sharedInstance{false};
+	std::atomic<bool> m_failed{false};
 
 public:
 
@@ -205,12 +207,62 @@ public:
 	static uint64 GetFileVersion(const WCHAR *exePath);
 
 	static Vst::AEffect *Create(const VSTPluginLib &plugin, bool forceLegacy);
+	static const char *ConcurrencyFallbackReason(const Vst::AEffect &effect);
+	static bool HasFailed(const Vst::AEffect &effect);
+
+	// GUI-thread-only loading and capture operations. Requests own their shared-memory slot
+	// and chunk mapping until the remote window procedure has returned.
+	class LoadingRequest;
+	class LoadingInstance;
+	static std::unique_ptr<LoadingInstance> BeginLoading(const VSTPluginLib &plugin);
+	static std::unique_ptr<LoadingRequest> BeginOpen(Vst::AEffect &effect);
+	static std::unique_ptr<LoadingRequest> BeginChunk(Vst::AEffect &effect, int32 index, const void *data, uint32 size);
+	static std::unique_ptr<LoadingRequest> BeginGetChunk(Vst::AEffect &effect, int32 index);
+	class LoadingRequest
+	{
+		friend class BridgeWrapper;
+		friend class LoadingInstance;
+		BridgeWrapper &m_wrapper;
+		BridgeMessage m_message;
+		AuxMem *m_aux = nullptr;
+		int m_slot = -1;
+		DWORD_PTR m_token = 0;
+		bool m_done = false;
+		LRESULT m_result = 0;
+		bool m_displayDeferred = false;
+		static void CALLBACK Completed(HWND, UINT, ULONG_PTR token, LRESULT result);
+		explicit LoadingRequest(BridgeWrapper &wrapper);
+		void Start();
+		bool FinishDisplayDeferral() noexcept;
+	public:
+		~LoadingRequest();
+		bool Poll();
+		// Call after Poll succeeds. False means the plugin supplied no chunk.
+		bool CopyChunk(std::vector<std::byte> &data);
+	};
+	class LoadingInstance
+	{
+		friend class BridgeWrapper;
+		BridgeWrapper *m_wrapper = nullptr;
+		mpt::PathString m_path;
+		std::unique_ptr<LoadingRequest> m_request;
+		DWORD m_started = 0;
+		bool m_ready = false;
+		explicit LoadingInstance(const VSTPluginLib &plugin);
+	public:
+		~LoadingInstance();
+		bool Poll();
+		Vst::AEffect *TakeEffect();
+	};
 
 protected:
 	BridgeWrapper();
 	~BridgeWrapper();
 
-	bool Init(const mpt::PathString &pluginPath, Generation bridgeGeneration, BridgeWrapper *sharedInstace);
+	bool Init(const mpt::PathString &pluginPath, Generation bridgeGeneration, BridgeWrapper *sharedInstace, bool launchOnly = false);
+	void FinishInit();
+	static std::map<DWORD_PTR, LoadingRequest *> m_loadingRequests;
+	bool HasFailed();
 
 	void ParseNextMessage(int msgID);
 	void DispatchToHost(DispatchMsg &msg);

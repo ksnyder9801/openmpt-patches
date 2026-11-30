@@ -14,6 +14,7 @@
 #include <atomic>
 
 #include "BridgeCommon.h"
+#include "LoadingDisplayUpdates.h"
 
 
 OPENMPT_NAMESPACE_BEGIN
@@ -56,6 +57,7 @@ protected:
 	HANDLE m_audioThread = nullptr;
 	Event m_sigThreadExit;  // Signal to kill audio thread
 
+	BridgeLoading::DisplayUpdates m_loadingDisplayUpdates;
 	bool m_needIdle = false;  // Plugin needs idle time
 
 public:

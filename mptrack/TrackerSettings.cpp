@@ -334,6 +334,7 @@ TrackerSettings::TrackerSettings(SettingsContainer &conf)
 	, mruListLength(conf, UL_("Misc"), UL_("MRUListLength"), 10)
 	// Plugins
 	, bridgeAllPlugins(conf, UL_("VST Plugins"), UL_("BridgeAllPlugins"), false)
+	, bridgeInitializationConcurrency(conf, UL_("VST Plugins"), UL_("BridgeInitializationConcurrency"), 0)
 	, enableAutoSuspend(conf, UL_("VST Plugins"), UL_("EnableAutoSuspend"), false)
 	, midiMappingInPluginEditor(conf, UL_("VST Plugins"), UL_("EnableMidiMappingInEditor"), true)
 	, pluginProjectPath(conf, UL_("VST Plugins"), UL_("ProjectPath"), mpt::ustring())

@@ -1055,7 +1055,7 @@ void SNDMIXPLUGIN::SetBypass(bool bypass)
 }
 
 
-void SNDMIXPLUGIN::Destroy()
+void SNDMIXPLUGIN::ReleaseInstance()
 {
 	if(pMixPlugin)
 	{
@@ -1064,6 +1064,12 @@ void SNDMIXPLUGIN::Destroy()
 		pMixPlugin->Release();
 		pMixPlugin = nullptr;
 	}
+}
+
+
+void SNDMIXPLUGIN::Destroy()
+{
+	ReleaseInstance();
 	pluginData.clear();
 	pluginData.shrink_to_fit();
 }

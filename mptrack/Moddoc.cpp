@@ -374,6 +374,13 @@ bool CModDoc::OnSaveDocument(const mpt::PathString &filename, const bool setPath
 
 bool CModDoc::SaveFile(const mpt::PathString &filename, bool allowRelativeSamplePaths)
 {
+	if(m_saveInProgress) return false;
+	struct SaveGuard
+	{
+		bool &flag;
+		explicit SaveGuard(bool &value) : flag(value) { flag = true; }
+		~SaveGuard() { flag = false; }
+	} saveGuard(m_saveInProgress);
 	try
 	{
 		mpt::IO::SafeOutputFile sf(filename, std::ios::binary, mpt::IO::FlushModeFromBool(TrackerSettings::Instance().MiscFlushFileBuffersOnSave));
@@ -486,6 +493,7 @@ void CModDoc::DeleteContents()
 
 BOOL CModDoc::DoSave(const mpt::PathString &filename, bool setPath)
 {
+	if(m_saveInProgress) return FALSE;
 	const mpt::PathString docFileName = GetPathNameMpt();
 	const mpt::ustring defaultExtension = m_SndFile.GetModSpecifications().GetFileExtension();
 

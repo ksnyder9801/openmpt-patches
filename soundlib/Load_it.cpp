@@ -10,6 +10,9 @@
 
 
 #include "stdafx.h"
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+#include "../mptrack/Vstplug.h"
+#endif
 #include "Loaders.h"
 #include "tuningcollection.h"
 #include "mod_specifications.h"
@@ -2112,6 +2115,9 @@ bool CSoundFile::SaveIT(std::ostream &f, const mpt::PathString &filename, bool c
 
 uint32 CSoundFile::SaveMixPlugins(std::ostream *file, bool updatePlugData)
 {
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	if(updatePlugData && CVstPlugin::SaveAllParametersParallel(*this)) updatePlugData = false;
+#endif
 	uint32 totalSize = 0;
 
 	for(PLUGINDEX i = 0; i < MAX_MIXPLUGINS; i++)

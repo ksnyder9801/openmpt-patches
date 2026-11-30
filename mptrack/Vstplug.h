@@ -18,6 +18,9 @@
 #include "../soundlib/plugins/PlugInterface.h"
 #include "../soundlib/Mixer.h"
 #include <VstDefinitions.h>
+#include <atomic>
+#include <bitset>
+#include <mutex>
 #include "plugins/VstEventQueue.h"
 #if defined(MODPLUG_TRACKER)
 #include "ExceptionHandler.h"
@@ -63,6 +66,13 @@ private:
 
 #if defined(MODPLUG_TRACKER)
 	ExceptionHandler::Context m_Ectx;
+	std::atomic<bool> m_loadingState{false};
+	std::atomic<bool> m_capturingState{false};
+	void FinishStateCapture();
+	std::mutex m_saveCallbacksMutex;
+	std::vector<int32> m_saveAutomation;
+	bool m_saveUpdateDisplay = false;
+	friend class PluginRestoreDialog;
 #endif // MODPLUG_TRACKER
 
 public:
@@ -75,7 +85,7 @@ private:
 	template <typename Tfn> DWORD SETryOrError(Tfn fn);
 
 public:
-	CVstPlugin(bool maskCrashes, HMODULE hLibrary, VSTPluginLib &factory, SNDMIXPLUGIN &mixPlugin, Vst::AEffect &effect, CSoundFile &sndFile);
+	CVstPlugin(bool maskCrashes, HMODULE hLibrary, VSTPluginLib &factory, SNDMIXPLUGIN &mixPlugin, Vst::AEffect &effect, CSoundFile &sndFile, bool deferOpen = false);
 	~CVstPlugin();
 
 	CVstPlugin(const CVstPlugin &) = delete;
@@ -103,14 +113,16 @@ public:
 		std::vector<ShellPlugin> shellPlugins;
 	};
 
-	static LoadResult LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception);
+	static LoadResult LoadPlugin(bool maskCrashes, VSTPluginLib &plugin, BridgeMode bridgeMode, unsigned long &exception, mpt::ustring *loadError = nullptr);
 	static bool SelectShellPlugin(bool maskCrashes, LoadResult &loadResult, const VSTPluginLib &plugin);
 	static void GetPluginMetadata(bool maskCrashes, LoadResult &loadResult, VSTPluginLib &plugin);
 
 protected:
-	static std::pair<Vst::AEffect *, Vst::MainProc> LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode);
+	static std::pair<Vst::AEffect *, Vst::MainProc> LoadPluginInternal(bool maskCrashes, VSTPluginLib &plugin, HMODULE &library, BridgeMode bridgeMode, mpt::ustring *loadError);
 
-	void Initialize();
+	void PrepareInitialize();
+	void Initialize(bool alreadyOpen = false);
+	void SaveAllParametersImpl();
 
 public:
 	int32 GetUID() const override;
@@ -160,6 +172,10 @@ public:
 public:
 	void SaveAllParameters() override;
 	void RestoreAllParameters(int32 program) override;
+#ifdef MODPLUG_TRACKER
+	static std::bitset<MAX_MIXPLUGINS> InitializePluginsOnLoad(CSoundFile &sndFile);
+	static bool SaveAllParametersParallel(CSoundFile &sndFile);
+#endif
 	void Process(float *pOutL, float *pOutR, uint32 numFrames) override;
 	using IMixPlugin::MidiSend;
 	bool MidiSend(mpt::const_byte_span midiData) override;

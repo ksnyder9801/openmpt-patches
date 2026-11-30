@@ -605,6 +605,17 @@ void PluginBridge::DispatchToPlugin(DispatchMsg &msg)
 			msg.result = 1;
 			switch(msg.value)
 			{
+			case kDeferLoadingDisplayUpdates:
+				if(msg.opt == 1.0f)
+				{
+					m_loadingDisplayUpdates.Begin();
+					msg.result = 1;
+				} else
+				{
+					const auto deferred = m_loadingDisplayUpdates.End();
+					msg.result = deferred != 0;
+				}
+				break;
 			case kUpdateEffectStruct:
 				UpdateEffectStruct();
 				break;
@@ -769,9 +780,13 @@ void PluginBridge::DispatchToPlugin(DispatchMsg &msg)
 
 	case effGetChunk:
 		// void** in [ptr] for chunk data address
-		if(m_getChunkMem.Create(static_cast<const wchar_t *>(origPtr), msg.result))
+		if(msg.result > 0 && *reinterpret_cast<void **>(extraData.data())
+			&& m_getChunkMem.Create(static_cast<const wchar_t *>(origPtr), msg.result))
 		{
 			std::memcpy(m_getChunkMem.Data(), *reinterpret_cast<void **>(extraData.data()), msg.result);
+		} else if(!*reinterpret_cast<void **>(extraData.data()))
+		{
+			msg.result = 0;
 		}
 		break;
 	}
@@ -985,6 +1000,7 @@ int32 PluginBridge::BuildProcessPointers(buf_t **(&inPointers), buf_t **(&outPoi
 // Send a message to the host.
 intptr_t PluginBridge::DispatchToHost(VstOpcodeToHost opcode, int32 index, intptr_t value, void *ptr, float opt)
 {
+	if(opcode == audioMasterUpdateDisplay && !m_isAudioThread && m_loadingDisplayUpdates.TryDefer()) return 0;
 	std::vector<char> dispatchData(sizeof(DispatchMsg), 0);
 	int64 ptrOut = 0;
 	char *ptrC = static_cast<char *>(ptr);

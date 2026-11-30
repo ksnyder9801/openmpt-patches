@@ -177,7 +177,12 @@ public:
 	bool IsValidPlugin(const VSTPluginLib *pLib) const;
 	std::vector<VSTPluginLib *> AddPlugin(const mpt::PathString &dllPath, bool maskCrashes, bool fromCache = true, bool *fileFound = nullptr, uint32 shellPluginID = 0);
 	bool RemovePlugin(VSTPluginLib *);
-	bool CreateMixPlugin(SNDMIXPLUGIN &, CSoundFile &);
+	// Supplying loadError collects a registered plugin's startup error for the module log.
+	bool CreateMixPlugin(SNDMIXPLUGIN &, CSoundFile &, mpt::ustring *loadError = nullptr);
+	VSTPluginLib *FindPlugin(const SNDMIXPLUGIN &) const;
+#if defined(MODPLUG_TRACKER) && defined(MPT_WITH_VST)
+	void PublishInitializedPlugin(SNDMIXPLUGIN &, IMixPlugin &, int32 magic, int32 uniqueID);
+#endif
 	void OnIdle();
 	static void ReportPlugException(const mpt::ustring &msg);
 
