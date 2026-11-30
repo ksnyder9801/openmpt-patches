@@ -22,6 +22,7 @@ struct HighDPISupportData
 		: m_user32{mpt::LibraryPath::System(P_("user32"))}
 	{
 		m_user32.Bind(m_SetThreadDpiAwarenessContext, "SetThreadDpiAwarenessContext");
+		m_user32.Bind(m_SetThreadDpiHostingBehavior, "SetThreadDpiHostingBehavior");
 		m_user32.Bind(m_GetDpiForWindow, "GetDpiForWindow");
 		m_user32.Bind(m_GetSystemMetricsForDpi, "GetSystemMetricsForDpi");
 #if MPT_WINNT_AT_LEAST(MPT_WIN_VISTA)  // Pre-Vista NONCLIENTMETRICS struct is not compatible with SystemParametersInfoForDpi
@@ -34,6 +35,11 @@ struct HighDPISupportData
 
 	using PSETTHREADDPIAWARENESSCONTEXT = HANDLE(WINAPI *)(HANDLE);
 	PSETTHREADDPIAWARENESSCONTEXT m_SetThreadDpiAwarenessContext = nullptr;
+
+	// DPI_HOSTING_BEHAVIOR is an int-sized enum. Avoid requiring its newer SDK
+	// declaration or a static import in builds targeting older Windows versions.
+	using PSETTHREADDPIHOSTINGBEHAVIOR = int(WINAPI *)(int);
+	PSETTHREADDPIHOSTINGBEHAVIOR m_SetThreadDpiHostingBehavior = nullptr;
 
 	using PGETDPIFORWINDOW = UINT(WINAPI *)(HWND);
 	PGETDPIFORWINDOW m_GetDpiForWindow = nullptr;
@@ -220,6 +226,26 @@ HighDPISupport::DPIAwarenessBypass::~DPIAwarenessBypass()
 {
 	if(auto instance = GetHighDPISupportData(); instance->m_SetThreadDpiAwarenessContext)
 		instance->m_SetThreadDpiAwarenessContext(m_previous);
+}
+
+
+HighDPISupport::MixedDPIHostingScope::MixedDPIHostingScope(bool enable)
+{
+	if(enable)
+	{
+		if(auto instance = GetHighDPISupportData(); instance->m_SetThreadDpiHostingBehavior)
+			m_previous = instance->m_SetThreadDpiHostingBehavior(1);  // DPI_HOSTING_BEHAVIOR_MIXED
+	}
+}
+
+
+HighDPISupport::MixedDPIHostingScope::~MixedDPIHostingScope()
+{
+	if(m_previous != -1)  // DPI_HOSTING_BEHAVIOR_INVALID: unavailable or failed
+	{
+		if(auto instance = GetHighDPISupportData(); instance->m_SetThreadDpiHostingBehavior)
+			instance->m_SetThreadDpiHostingBehavior(m_previous);
+	}
 }
 
 

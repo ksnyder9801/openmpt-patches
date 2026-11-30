@@ -71,6 +71,20 @@ namespace HighDPISupport
 	private:
 		HANDLE m_previous = {};
 	};
+
+	// Opt in only windows created in this scope to hosting legacy-DPI children.
+	// On Windows versions before 10 1803 this leaves the existing behavior intact.
+	class MixedDPIHostingScope
+	{
+	public:
+		explicit MixedDPIHostingScope(bool enable);
+		~MixedDPIHostingScope();
+		MixedDPIHostingScope(const MixedDPIHostingScope &) = delete;
+		MixedDPIHostingScope &operator=(const MixedDPIHostingScope &) = delete;
+
+	private:
+		int m_previous = -1;
+	};
 };
 
 OPENMPT_NAMESPACE_END
