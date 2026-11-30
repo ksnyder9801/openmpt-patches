@@ -134,7 +134,8 @@ protected:
 		PatternSamplePreview::Peaks peaks;
 	};
 	std::map<SAMPLEINDEX, SamplePreviewPeaks> m_samplePreviewPeaks;
-	std::vector<std::vector<SamplePreview>> BuildSamplePreviews(PATTERNINDEX pattern, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel);
+	std::vector<std::vector<SamplePreview>> BuildSamplePreviews(PATTERNINDEX pattern, ORDERINDEX order, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel);
+	const ModSample &GetPreviewSample(SAMPLEINDEX sample) const;
 	void DrawSamplePreview(const SamplePreview &preview, ROWINDEX row, int x, int width, int background);
 	CDC m_offScreenDC, m_vuMeterDC;
 	CBitmap m_offScreenBitmap, m_vuMeterBitmap;
@@ -160,6 +161,25 @@ protected:
 	PatternRect m_Selection;              // Upper-left / Lower-right corners of selection.
 
 	// Drag&Drop
+	COleDropTarget m_fileDropTarget;
+	struct SampleDrop
+	{
+		mpt::PathString path;
+		std::unique_ptr<CSoundFile> source;
+		std::optional<PatternCursor> cell;
+		SAMPLEINDEX sample = SAMPLEINDEX_INVALID;
+		ModCommand::INSTR instrument = 0;
+		bool triedLoading = false;
+
+		ModCommand MakeCommand(ModCommand command) const;
+	} m_sampleDrop;
+	bool m_openDroppedFiles = false;
+	bool FindSampleDropSlots();
+	void LoadSampleDrop();
+	void SetSampleDropCell(std::optional<PatternCursor> cell);
+	bool UpdateSampleDrop(CPoint point);
+	bool CommitSampleDrop();
+
 	DragItem m_nDragItem;  // Currently dragged item
 	DragItem m_nDropItem;  // Currently hovered item during dragondrop
 	RECT m_rcDragItem, m_rcDropItem;
@@ -308,7 +328,7 @@ public:
 	void OnDropSelection();
 
 public:
-	void DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nPattern, bool selEnable, bool isPlaying, ROWINDEX startRow, ROWINDEX numRows, CHANNELINDEX startChan, CRect &rcClient, int *pypaint);
+	void DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nPattern, ORDERINDEX order, bool selEnable, bool isPlaying, ROWINDEX startRow, ROWINDEX numRows, CHANNELINDEX startChan, CRect &rcClient, int *pypaint);
 	void DrawLetter(int x, int y, char letter, int sizex = 10, int ofsx = 0);
 	void DrawLetter(int x, int y, wchar_t letter, int sizex = 10, int ofsx = 0);
 #if MPT_CXX_AT_LEAST(20)
@@ -371,6 +391,12 @@ public:
 	//{{AFX_VIRTUAL(CViewPattern)
 	void OnDraw(CDC *) override;
 	void OnInitialUpdate() override;
+	DROPEFFECT OnDragEnter(COleDataObject *data, DWORD keyState, CPoint point) override;
+	DROPEFFECT OnDragOver(COleDataObject *data, DWORD keyState, CPoint point) override;
+	DROPEFFECT OnDragScroll(DWORD, CPoint) override { return DROPEFFECT_NONE; }
+	void OnDragLeave() override;
+	BOOL OnDrop(COleDataObject *data, DROPEFFECT effect, CPoint point) override;
+	bool OnDragonDrop(bool doDrop, const DRAGONDROP &dropInfo) override;
 	void OnDPIChanged() override;
 	BOOL OnScrollBy(CSize sizeScroll, BOOL bDoScroll = TRUE) override;
 	BOOL PreTranslateMessage(MSG *pMsg) override;

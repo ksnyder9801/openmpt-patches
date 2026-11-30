@@ -103,6 +103,7 @@ BEGIN_MESSAGE_MAP(CModTree, CTreeCtrl)
 	ON_WM_KILLFOCUS()
 	ON_WM_SETFOCUS()
 	ON_WM_MOUSEMOVE()
+	ON_WM_CAPTURECHANGED()
 	ON_WM_LBUTTONUP()
 	ON_WM_RBUTTONUP()
 	ON_WM_XBUTTONUP()
@@ -297,6 +298,13 @@ BOOL CModTree::PreTranslateMessage(MSG *pMsg)
 		switch(pMsg->wParam)
 		{
 		case VK_ESCAPE:
+			if(m_dwStatus & TREESTATUS_DRAGGING)
+			{
+				m_hItemDrop = nullptr;
+				SetDropWindow(nullptr);
+				OnEndDrag(TREESTATUS_DRAGGING);
+				return TRUE;
+			}
 			GetParent()->PostMessage(WM_COMMAND, ID_CLOSE_LIBRARY_FILTER);
 			break;
 		}
@@ -2912,7 +2920,7 @@ void CModTree::OnBeginDrag(HTREEITEM hItem, bool bLeft, LRESULT *pResult)
 	{
 		bool bDrag = false;
 
-		m_hDropWnd = NULL;
+		SetDropWindow(nullptr);
 		m_hItemDrag = hItem;
 		if(m_hItemDrag != NULL)
 		{
@@ -3028,7 +3036,7 @@ void CModTree::OnItemRightClick(HTREEITEM hItem, CPoint pt)
 		} else
 		{
 			m_hItemDrop = NULL;
-			m_hDropWnd = NULL;
+			SetDropWindow(nullptr);
 			OnEndDrag(TREESTATUS_DRAGGING);
 		}
 	} else
@@ -3036,7 +3044,7 @@ void CModTree::OnItemRightClick(HTREEITEM hItem, CPoint pt)
 		if(m_dwStatus & TREESTATUS_DRAGGING)
 		{
 			m_hItemDrop = NULL;
-			m_hDropWnd = NULL;
+			SetDropWindow(nullptr);
 			OnEndDrag(TREESTATUS_DRAGGING);
 		}
 		HMENU hMenu = ::CreatePopupMenu(), hSubMenu = nullptr;
@@ -3423,7 +3431,34 @@ void CModTree::OnSelChanged(LPNMHDR, LRESULT *)
 }
 
 
-void CModTree::OnEndDrag(DWORD dwMask)
+void CModTree::SetDropWindow(HWND wnd)
+{
+	if(wnd != m_hDropWnd && m_hDropWnd != m_hWnd)
+	{
+		if(auto previous = CWnd::FromHandlePermanent(m_hDropWnd))
+		{
+			DRAGONDROP leave;
+			previous->SendMessage(WM_MOD_DRAGONDROPPING, FALSE, reinterpret_cast<LPARAM>(&leave));
+		}
+	}
+	m_hDropWnd = wnd;
+}
+
+
+void CModTree::OnCaptureChanged(CWnd *wnd)
+{
+	if(m_dwStatus & TREESTATUS_DRAGGING)
+	{
+		m_dwStatus &= ~TREESTATUS_DRAGGING;
+		m_hItemDrop = nullptr;
+		SetDropWindow(nullptr);
+		SelectDropTarget(nullptr);
+	}
+	CTreeCtrl::OnCaptureChanged(wnd);
+}
+
+
+void CModTree::OnEndDrag(DWORD dwMask, std::optional<CPoint> point)
 {
 	if(m_dwStatus & dwMask)
 	{
@@ -3445,12 +3480,18 @@ void CModTree::OnEndDrag(DWORD dwMask)
 					if(dropinfo.dropType == DRAGONDROP_SONG)
 					{
 						theApp.OpenDocumentFile(fullPath.ToCString());
-					} else
+					} else if(auto target = CWnd::FromHandlePermanent(m_hDropWnd))
 					{
-						::SendMessage(m_hDropWnd, WM_MOD_DRAGONDROPPING, TRUE, (LPARAM)&dropinfo);
+						if(point)
+						{
+							ClientToScreen(&*point);
+							dropinfo.screenPoint = point;
+						}
+						target->SendMessage(WM_MOD_DRAGONDROPPING, TRUE, reinterpret_cast<LPARAM>(&dropinfo));
 					}
 				}
 			}
+			SetDropWindow(nullptr);
 		}
 	}
 }
@@ -3458,14 +3499,14 @@ void CModTree::OnEndDrag(DWORD dwMask)
 
 void CModTree::OnLButtonUp(UINT nFlags, CPoint point)
 {
-	OnEndDrag(TREESTATUS_LDRAG);
+	OnEndDrag(TREESTATUS_LDRAG, point);
 	CTreeCtrl::OnLButtonUp(nFlags, point);
 }
 
 
 void CModTree::OnRButtonUp(UINT nFlags, CPoint point)
 {
-	OnEndDrag(TREESTATUS_RDRAG);
+	OnEndDrag(TREESTATUS_RDRAG, point);
 	CTreeCtrl::OnRButtonUp(nFlags, point);
 }
 
@@ -3518,7 +3559,7 @@ void CModTree::OnMouseMove(UINT nFlags, CPoint point)
 			GetClientRect(&rect);
 			if(rect.PtInRect(point))
 			{
-				m_hDropWnd = m_hWnd;
+				SetDropWindow(m_hWnd);
 				bool bCanDrop = CanDrop(HitTest(point, &flags), false);
 				SetCursor((bCanDrop) ? CMainFrame::curDragging : CMainFrame::curNoDrop2);
 			} else
@@ -3526,19 +3567,23 @@ void CModTree::OnMouseMove(UINT nFlags, CPoint point)
 				CPoint screenPt = point;
 				ClientToScreen(&screenPt);
 				HWND hwnd = ::WindowFromPoint(screenPt);
-				if(hwnd != m_hDropWnd)
+				// A file's pattern drop target can change from one cell to the next within the same view.
+				const bool libraryFile = m_SongFileName.empty() && (m_itemDrag.type == MODITEM_INSLIB_SAMPLE || m_itemDrag.type == MODITEM_INSLIB_INSTRUMENT);
+				if(hwnd != m_hDropWnd || (libraryFile && CWnd::FromHandlePermanent(hwnd)))
 				{
 					bool canDrop = false;
-					m_hDropWnd = hwnd;
+					SetDropWindow(hwnd);
+					m_hItemDrop = nullptr;
 					if(hwnd == m_hWnd)
 					{
 						canDrop = true;
-					} else if(hwnd != NULL)
+					} else if(CWnd::FromHandlePermanent(hwnd))
 					{
 						DRAGONDROP dropinfo;
 						mpt::PathString fullPath;
 						if(GetDropInfo(dropinfo, fullPath))
 						{
+							dropinfo.screenPoint = screenPt;
 							if(dropinfo.dropType == DRAGONDROP_SONG)
 							{
 								canDrop = true;

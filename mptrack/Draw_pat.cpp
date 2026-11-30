@@ -655,13 +655,14 @@ void CViewPattern::OnDraw(CDC *pDC)
 		{
 			UINT nSkip = m_nMidRow - yofs;
 			PATTERNINDEX nPrevPat = PATTERNINDEX_INVALID;
+			ORDERINDEX prevOrder = ORDERINDEX_INVALID;
 
 			// Display previous pattern
 			if(patternSetup[PatternSetup::ShowPrevNextPattern])
 			{
 				if(m_nOrder > 0 && m_nOrder < ordCount)
 				{
-					ORDERINDEX prevOrder = order.GetPreviousOrderIgnoringSkips(m_nOrder);
+					prevOrder = order.GetPreviousOrderIgnoringSkips(m_nOrder);
 					//Skip +++ items
 
 					if(m_nOrder < order.size() && order[m_nOrder] == m_nPattern)
@@ -678,7 +679,7 @@ void CViewPattern::OnDraw(CDC *pDC)
 				ypaint += (nSkip - n) * m_szCell.cy;
 				rect.SetRect(0, m_szHeader.cy, nColumnWidth * numChannels + m_szHeader.cx, ypaint - 1);
 				m_Dib.SetBlendMode(true);
-				DrawPatternData(hdc, lineWidth, nPrevPat, false, false,
+				DrawPatternData(hdc, lineWidth, nPrevPat, prevOrder, false, false,
 						nPrevRows - n, nPrevRows, xofs, rcClient, &ypaint);
 				m_Dib.SetBlendMode(false);
 			} else
@@ -701,7 +702,7 @@ void CViewPattern::OnDraw(CDC *pDC)
 
 	UINT nrows = sndFile.Patterns.IsValidPat(m_nPattern) ? sndFile.Patterns[m_nPattern].GetNumRows() : 0;
 	int ypatternend = ypaint + (nrows-yofs)*m_szCell.cy;
-	DrawPatternData(hdc, lineWidth, m_nPattern, true, (pMainFrm->GetModPlaying() == pModDoc),
+	DrawPatternData(hdc, lineWidth, m_nPattern, m_nOrder, true, (pMainFrm->GetModPlaying() == pModDoc),
 					yofs, nrows, xofs, rcClient, &ypaint);
 	// Display next pattern
 	if(patternSetup[PatternSetup::ShowPrevNextPattern] && (ypaint < rcClient.bottom) && (ypaint == ypatternend))
@@ -724,7 +725,7 @@ void CViewPattern::OnDraw(CDC *pDC)
 				ROWINDEX n = std::min(static_cast<ROWINDEX>(nVisRows), nNextRows);
 
 				m_Dib.SetBlendMode(true);
-				DrawPatternData(hdc, lineWidth, nNextPat, false, false,
+				DrawPatternData(hdc, lineWidth, nNextPat, nNextOrder, false, false,
 						0, n, xofs, rcClient, &ypaint);
 				m_Dib.SetBlendMode(false);
 			}
@@ -887,19 +888,25 @@ static constexpr UINT EncodeRowColor(int rowBkCol, int rowCol, bool rowSelected)
 }
 
 
-std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSamplePreviews(PATTERNINDEX patternIndex, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel)
+const ModSample &CViewPattern::GetPreviewSample(SAMPLEINDEX sample) const
+{
+	return sample == SAMPLEINDEX_INVALID ? m_sampleDrop.source->GetSample(1) : GetDocument()->GetSoundFile().GetSample(sample);
+}
+
+
+std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSamplePreviews(PATTERNINDEX patternIndex, ORDERINDEX orderIndex, CHANNELINDEX firstChannel, CHANNELINDEX lastChannel)
 {
 	const auto &sndFile = GetDocument()->GetSoundFile();
 	const auto &pattern = sndFile.Patterns[patternIndex];
 	const auto &order = Order();
+	const bool showSongSamples = TrackerSettings::Instance().patternWaveformPreview;
 	constexpr int maxOrders = 16, maxRows = 2048;
-	struct SourceRow { PATTERNINDEX pattern; ROWINDEX row; double seconds = 0; };
+	struct SourceRow { PATTERNINDEX pattern; ORDERINDEX order; ROWINDEX row; double seconds = 0; };
 	std::vector<SourceRow> rows;
 	ORDERINDEX context = ORDERINDEX_INVALID;
-	// Prefer the actual selected occurrence, then the nearest occurrence for the
-	// adjacent-pattern display. Reused patterns / control flow remain ambiguous.
-	if(m_nOrder < order.size() && order[m_nOrder] == patternIndex)
-		context = m_nOrder;
+	// A pattern selected outside the order list can still have a nearby occurrence.
+	if(orderIndex < order.size() && order[orderIndex] == patternIndex)
+		context = orderIndex;
 	else for(int distance = 1; distance <= maxOrders && context == ORDERINDEX_INVALID; distance++)
 	{
 		for(const int64 candidate : {int64(m_nOrder) - distance, int64(m_nOrder) + distance})
@@ -918,12 +925,12 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 			if(!sndFile.Patterns.IsValidPat(patIndex)) continue; // skip marker
 			const auto &pat = sndFile.Patterns[patIndex];
 			for(int r = pat.GetNumRows() - 1; r >= 0 && rows.size() < maxRows; r--)
-				rows.push_back({patIndex, static_cast<ROWINDEX>(r)});
+				rows.push_back({patIndex, static_cast<ORDERINDEX>(ord), static_cast<ROWINDEX>(r)});
 		}
 		std::reverse(rows.begin(), rows.end());
 	}
 	const int historyRows = static_cast<int>(rows.size());
-	for(ROWINDEX r = 0; r < pattern.GetNumRows(); r++) rows.push_back({patternIndex, r});
+	for(ROWINDEX r = 0; r < pattern.GetNumRows(); r++) rows.push_back({patternIndex, orderIndex, r});
 	auto tempo = order.GetDefaultTempo();
 	uint32 speed = order.GetDefaultSpeed();
 	for(auto &source : rows)
@@ -957,6 +964,11 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 	};
 	for(CHANNELINDEX ch = firstChannel; ch < lastChannel; ch++)
 	{
+		const auto &dropCell = m_sampleDrop.cell;
+		const bool dropChannel = dropCell && dropCell->GetChannel() == ch;
+		if(!showSongSamples && !dropChannel)
+			continue;
+		bool dropTriggered = false;
 		ModCommand::INSTR instrument = 0;
 		PatternSamplePreview::Offsets offsets;
 		std::optional<SamplePreview> current;
@@ -968,7 +980,7 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 			preview.end = end;
 			if(preview.first < 0)
 			{
-				PatternSamplePreview::Advance(preview.cursor, -double(preview.first) * m_szCell.cy * preview.framesPerPixel, preview.loop, sndFile.GetSample(preview.sample).nLength);
+				PatternSamplePreview::Advance(preview.cursor, -double(preview.first) * m_szCell.cy * preview.framesPerPixel, preview.loop, GetPreviewSample(preview.sample).nLength);
 				preview.first = 0;
 			}
 			if(preview.cursor.active) previews[ch].push_back(preview);
@@ -976,8 +988,14 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 		for(size_t index = 0; index < rows.size(); index++)
 		{
 			const auto &source = rows[index];
-			const auto &command = *sndFile.Patterns[source.pattern].GetpModCommand(source.row, ch);
+			auto command = *sndFile.Patterns[source.pattern].GetpModCommand(source.row, ch);
 			const int r = static_cast<int>(index) - historyRows;
+			const bool dropTrigger = dropChannel && source.order == m_nOrder && source.pattern == m_nPattern && source.row == dropCell->GetRow();
+			if(dropTrigger)
+			{
+				command = m_sampleDrop.MakeCommand(command);
+				dropTriggered = true;
+			}
 			if(command.IsPcNote()) continue;
 			if(command.instr) instrument = command.instr;
 			const bool highCommand = command.command == CMD_S3MCMDEX && (command.param & 0xF0) == 0xA0;
@@ -995,7 +1013,7 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 				if(current && sustain)
 				{
 					finish(r);
-					const auto &sample = sndFile.GetSample(current->sample);
+					const auto &sample = GetPreviewSample(current->sample);
 					PatternSamplePreview::Advance(current->cursor, double(r - current->first) * m_szCell.cy * current->framesPerPixel, current->loop, sample.nLength);
 					PatternSamplePreview::Release(current->cursor);
 					current->loop = loopFor(sample, false);
@@ -1013,12 +1031,14 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 			if(!command.IsNote()) continue;
 			finish(r);
 			current.reset();
-			const auto sampleIndex = sndFile.GetSampleIndex(command.note, instrument);
+			if(!showSongSamples && !dropTrigger) continue;
+			const bool useDropSample = dropTriggered && instrument == m_sampleDrop.instrument;
+			const auto sampleIndex = useDropSample ? SAMPLEINDEX_INVALID : sndFile.GetSampleIndex(command.note, instrument);
 			if(!sampleIndex) continue;
-			const auto &sample = sndFile.GetSample(sampleIndex);
+			const auto &sample = GetPreviewSample(sampleIndex);
 			if(!sample.HasSampleData() || sample.uFlags[CHN_ADLIB]) continue;
 			int note = command.note;
-			if(sndFile.GetNumInstruments() && instrument <= sndFile.GetNumInstruments() && sndFile.Instruments[instrument])
+			if(!useDropSample && sndFile.GetNumInstruments() && instrument <= sndFile.GetNumInstruments() && sndFile.Instruments[instrument])
 				note = sndFile.Instruments[instrument]->NoteMap[note - NOTE_MIN];
 			if(!ModCommand::IsNote(static_cast<ModCommand::NOTE>(note))) continue;
 			if(sndFile.UseFinetuneAndTranspose()) note += sample.RelativeTone;
@@ -1061,7 +1081,7 @@ std::vector<std::vector<CViewPattern::SamplePreview>> CViewPattern::BuildSampleP
 void CViewPattern::DrawSamplePreview(const SamplePreview &preview, ROWINDEX row, int x, int width, int background)
 {
 	using namespace PatternSamplePreview;
-	const auto &sample = GetDocument()->GetSoundFile().GetSample(preview.sample);
+	const auto &sample = GetPreviewSample(preview.sample);
 	if(!sample.HasSampleData()) return;
 	auto cursor = preview.cursor;
 	Advance(cursor, double(int(row) - preview.first) * m_szCell.cy * preview.framesPerPixel, preview.loop, sample.nLength);
@@ -1116,7 +1136,7 @@ void CViewPattern::DrawSamplePreview(const SamplePreview &preview, ROWINDEX row,
 }
 
 
-void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nPattern, bool selEnable,
+void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nPattern, ORDERINDEX orderIndex, bool selEnable,
 	bool isPlaying, ROWINDEX startRow, ROWINDEX numRows, CHANNELINDEX startChan, CRect &rcClient, int *pypaint)
 {
 	static_assert(1 << PatternCursor::lastColumn <= Util::MaxValueOfType(ChannelState{}.selectedCols), "Columns are used as bitmasks");
@@ -1128,7 +1148,8 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 	const CPattern &pattern = sndFile.Patterns[nPattern];
 	const FlagSet<PatternSetup> patternSetupFlags = TrackerSettings::Instance().patternSetup;
 	const bool volumeColumnIsHex = TrackerSettings::Instance().patternVolColHex;
-	const bool waveformPreview = TrackerSettings::Instance().patternWaveformPreview;
+	const auto dropCell = selEnable ? m_sampleDrop.cell : std::nullopt;
+	const bool waveformPreview = TrackerSettings::Instance().patternWaveformPreview || (m_sampleDrop.cell && (selEnable || orderIndex > m_nOrder));
 
 	const PATTERNFONT *pfnt = PatternFont::currentFont;
 	CRect rect;
@@ -1150,7 +1171,7 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 	while((maxcol > startChan) && (m_chnState[maxcol -1].selectedCols & COLUMN_BITS_INVISIBLE))
 		maxcol--;
 
-	const auto previews = waveformPreview ? BuildSamplePreviews(nPattern, startChan, maxcol) : std::vector<std::vector<SamplePreview>>{};
+	const auto previews = waveformPreview ? BuildSamplePreviews(nPattern, orderIndex, startChan, maxcol) : std::vector<std::vector<SamplePreview>>{};
 
 	// Check if there's no "hole" in the visible columns (to speed up empty pattern cell drawing)
 	bool allColumnsConsecutive = true;
@@ -1295,12 +1316,20 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 			int x = 0, xClear = 0, bk_col, tx_col, col_sel, fx_col;
 
 			const ModCommand *m = pattern.GetpModCommand(row, static_cast<CHANNELINDEX>(col));
+			const bool dropChannel = dropCell && col == dropCell->GetChannel();
+			const bool dropTrigger = dropChannel && row == dropCell->GetRow();
+			ModCommand dropCommand;
+			if(dropTrigger)
+			{
+				dropCommand = m_sampleDrop.MakeCommand(*m);
+				m = &dropCommand;
+			}
 
 			// Should empty volume commands be replaced with a volume command showing the default volume?
-			const auto defaultVolume = patternSetupFlags[PatternSetup::ShowDefaultVolume] ? DrawDefaultVolume(*m) : std::nullopt;
+			const auto defaultVolume = patternSetupFlags[PatternSetup::ShowDefaultVolume] && !dropTrigger ? DrawDefaultVolume(*m) : std::nullopt;
 
 			DWORD dwSpeedUpMask = 0;
-			if(useSpeedUpMask && (!waveformPreview || previews[col].empty()) && (m_chnState[col].selectedCols & COLUMN_BITS_SKIP) && (row))
+			if(useSpeedUpMask && !dropChannel && (!waveformPreview || previews[col].empty()) && (m_chnState[col].selectedCols & COLUMN_BITS_SKIP) && (row))
 			{
 				const ModCommand *mold = m - ncols;
 				const auto oldDefaultVolume = patternSetupFlags[PatternSetup::ShowDefaultVolume] ? DrawDefaultVolume(*mold) : std::nullopt;
@@ -1331,6 +1360,7 @@ void CViewPattern::DrawPatternData(HDC hdc, const int lineWidth, PATTERNINDEX nP
 			m_chnState[col].selectedCols |= COLUMN_BITS_SKIP;
 			col_sel = 0;
 			if(bRowSel) col_sel = m_chnState[col].selectedCols & COLUMN_BITS_ALLCOLUMNS;
+			if(dropTrigger) col_sel |= COLUMN_BITS_NOTE | COLUMN_BITS_INSTRUMENT;
 			tx_col = row_col;
 			bk_col = row_bkcol;
 			if (col_sel)

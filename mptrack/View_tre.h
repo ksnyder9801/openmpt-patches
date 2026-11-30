@@ -319,10 +319,12 @@ protected:
 	afx_msg void OnRButtonUp(UINT nFlags, CPoint point);
 	afx_msg void OnXButtonUp(UINT nFlags, UINT nButton, CPoint point);
 	afx_msg void OnMouseMove(UINT nFlags, CPoint point);
+	afx_msg void OnCaptureChanged(CWnd *wnd);
+	void SetDropWindow(HWND wnd);
 	afx_msg void OnBeginDrag(HTREEITEM, bool bLeft, LRESULT *pResult);
 	afx_msg void OnBeginLDrag(LPNMHDR, LRESULT *pResult);
 	afx_msg void OnBeginRDrag(LPNMHDR, LRESULT *pResult);
-	afx_msg void OnEndDrag(DWORD dwMask);
+	void OnEndDrag(DWORD dwMask, std::optional<CPoint> point = std::nullopt);
 	afx_msg void OnItemDblClk(LPNMHDR phdr, LRESULT *pResult);
 	afx_msg void OnItemReturn(LPNMHDR, LRESULT *pResult);
 	afx_msg void OnItemLeftClick(LPNMHDR pNMHDR, LRESULT *pResult);
